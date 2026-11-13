@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const db = require('./db');
 const exporter = require('./console-export');
 const renderer = require('./renderer');
+const designStore = require('./design-store');
 
 // Virus tarayici/yedekleme araci dosyayi kisa sure kilitleyince rename EPERM
 // verir. Canlida bu tum taramayi dusurdu; birkac kez dene, olmazsa dogrudan yaz.
@@ -68,6 +69,8 @@ function caption(template, row, contact) {
 // siliniyordu. Canli 7 Eki 2026: ayni fatura 3 numaraya gunde 4 kez + 28 geri cekme;
 // 9 Eki'de Expert hatti banlandi. Iptal/iade ayri kontrol edilir (reconcileSent).
 const FP_VERSION = 2;
+// Vega konsolu UBL uretemediginde yeniden deneme araliklari (dakika); bkz. recordFailure.
+const RETRY_MINUTES = [2, 10, 30];
 function fingerprint(row) {
     const values = [
         row.BELGENO, row.TARIH instanceof Date ? row.TARIH.toISOString() : row.TARIH,
@@ -182,6 +185,63 @@ class Integration {
     uiLog(entry) {
         try { if (typeof this.host.log === 'function') this.host.log({ ruleName: 'e-Fatura PDF', ...entry }); }
         catch { /* ana log yazilamadi, dosya logu yeterli */ }
+    }
+
+    // Vega konsolu bir faturadan UBL uretemediginde (ExportError) ayni faturayi her
+    // 30 sn'lik taramada yeniden denemek hem SYSTEM gorevini hem Vega'yi bosuna
+    // calistirir. Artan aralikla (2, 10, 30 dk) toplam maxExportAttempts denemeden
+    // sonra 'gaveup' olur ve bir daha denenmez (durum state.json'da kalici).
+    // Diger hatalar (dizayn yok, WhatsApp) eskisi gibi her turda yeniden denenir.
+    backoffUntil(doc) {
+        const t = doc && doc.nextRetryAt ? Date.parse(doc.nextRetryAt) : 0;
+        return t > Date.now() ? t : 0;
+    }
+
+    nextRetryDelayMs(attempts) {
+        const steps = RETRY_MINUTES;
+        return steps[Math.min(Math.max(attempts, 1) - 1, steps.length - 1)] * 60000;
+    }
+
+    maxExportAttempts() { return Math.max(1, Number(this.settings.maxExportAttempts) || 4); }
+
+    // Belge isleme hatasini kaydeder; kullaniciya kisa metin, loga tam teknik dokum.
+    recordFailure(itemKey, row, e) {
+        const previous = this.state.doc(itemKey) || {};
+        const attempts = Number(previous.attempts || 0) + 1;
+        const exportFail = !!(e && e.exportFailure);
+        const shown = (e && e.userMessage) || e.message;
+        const patch = { status: 'error', attempts, lastError: e.message, lastUserError: shown };
+        let gaveUp = false, note = '';
+        if (exportFail) {
+            if (attempts >= this.maxExportAttempts()) {
+                gaveUp = true;
+                patch.status = 'gaveup'; patch.gaveUpAt = new Date().toISOString(); patch.nextRetryAt = null;
+                note = ` (${attempts}. deneme; otomatik deneme durduruldu)`;
+            } else {
+                const ms = this.nextRetryDelayMs(attempts);
+                patch.nextRetryAt = new Date(Date.now() + ms).toISOString();
+                note = ` (${attempts}. deneme; sonraki deneme ${Math.round(ms / 60000)} dk sonra)`;
+            }
+        }
+        this.state.setDoc(itemKey, patch);
+        this.lastError = shown;
+        if (exportFail || previous.lastError !== e.message) this.log('ERROR', `${row.BELGENO} islenemedi: ${e.message}${note}`);
+        if (gaveUp || previous.lastUserError !== shown) {
+            this.uiLog({
+                status: 'failed', name: 'e-Fatura PDF', evrak: row.BELGENO,
+                error: shown + (gaveUp ? ' Bu fatura için otomatik deneme durduruldu.' : ''),
+            });
+        }
+    }
+
+    // Vazgecilen faturalari (gaveup) yeniden denemeye al. Vega tarafi duzeltildikten sonra kullanilir.
+    retryGivenUp() {
+        let n = 0;
+        for (const [key, v] of Object.entries(this.state.data.documents)) {
+            if (v && v.status === 'gaveup') { this.state.setDoc(key, { status: 'error', attempts: 0, nextRetryAt: null }, false); n++; }
+        }
+        if (n) this.state.save();
+        return n;
     }
 
     log(level, message) {
@@ -307,7 +367,8 @@ class Integration {
             cursor = Number(row.IND);
             const key = this.documentKey(ctx, row);
             const old = this.state.doc(key);
-            if (old && (old.status === 'sent' || old.status === 'skipped' || old.status === 'queued')) continue;
+            if (old && (old.status === 'sent' || old.status === 'skipped' || old.status === 'queued' || old.status === 'gaveup')) continue;
+            if (old && old.status === 'error' && this.backoffUntil(old)) continue;   // yeniden deneme zamani gelmedi
             this.state.setDoc(key, {
                 status: 'queued', queuedAt, contextKey: ctxKey, ind: Number(row.IND), belgeNo: row.BELGENO,
                 cariInd: row.CARIIND, type: row.DOCUMENT_TYPE, amount: row.TUTAR,
@@ -358,13 +419,7 @@ class Integration {
                     if (r.paused) break;
                     if (r.sent) used = true;
                 } catch (e) {
-                    const previous = this.state.doc(it.key) || {};
-                    this.state.setDoc(it.key, { status: 'error', attempts: Number(previous.attempts || 0) + 1, lastError: e.message });
-                    this.lastError = e.message;
-                    if (previous.lastError !== e.message) {
-                        this.log('ERROR', `${row.BELGENO} islenemedi: ${e.message}`);
-                        this.uiLog({ status: 'failed', name: 'e-Fatura PDF', evrak: row.BELGENO, error: e.message });
-                    }
+                    this.recordFailure(it.key, row, e);
                     results.push({ belgeNo: row.BELGENO, error: e.message });
                     break;
                 }
@@ -377,7 +432,9 @@ class Integration {
         const itemKey = this.documentKey(ctx, row);
         const old = this.state.doc(itemKey);
         // 'queued' modu sıradan çıkan faturadır: kayıt zaten 'queued' durumunda, korumaya takılmaz.
-        if (mode === 'initial' && old && (old.status === 'sent' || old.status === 'skipped' || old.status === 'queued')) return { skipped: old.status, belgeNo: row.BELGENO };
+        if (mode === 'initial' && old && (old.status === 'sent' || old.status === 'skipped' || old.status === 'queued' || old.status === 'gaveup')) return { skipped: old.status, belgeNo: row.BELGENO };
+        // Konsol hatasindan sonra yeniden deneme zamani gelmedi: konsolu/gorevi calistirma.
+        if (mode === 'initial' && old && old.status === 'error' && this.backoffUntil(old)) return { skipped: 'bekleme', belgeNo: row.BELGENO };
 
         const contacts = await this.host.resolveCariContacts(ctx.firmaNo, [Number(row.CARIIND)]);
         const contact = contacts.get(Number(row.CARIIND));
@@ -460,6 +517,7 @@ class Integration {
                 revision: mode === 'update' ? Number((old && old.revision) || 1) + 1 : 1,
                 updates: mode === 'update' ? Number((old && old.updates) || 0) + 1 : 0,
                 pendingFingerprint: null, pendingSince: null,
+                nextRetryAt: null, nextChangeRetryAt: null, changeAttempts: 0,
                 pdfBytes: rendered.pdf.length, exportMode: exported.mode,
             });
             if (mode === 'update' && old) {
@@ -615,15 +673,32 @@ class Integration {
                     continue;
                 }
                 if (this.updateDecision(doc, currentFingerprint) === 'send') {
+                    // Onceki guncelleme denemesi konsol hatasi verdiyse bekleme suresi dolmadan yeniden deneme.
+                    if (doc.nextChangeRetryAt && Date.parse(doc.nextChangeRetryAt) > Date.now()) continue;
                     const r = await withSlot(doc, () => this.processOne(ctx, row, 'update'));
                     results.push(r);
                     if (r && r.slotWait) break;
                 }
             } catch (e) {
-                this.state.setDoc(doc.key, { lastChangeError: e.message, changeAttempts: Number(doc.changeAttempts || 0) + 1 });
-                this.lastError = e.message;
-                this.log('ERROR', `${doc.belgeNo || doc.ind} degisiklik/iptal islenemedi: ${e.message}`);
-                this.uiLog({ status: 'failed', name: doc.contactName || 'e-Fatura PDF', evrak: doc.belgeNo || String(doc.ind), error: `degisiklik/iptal islenemedi: ${e.message}` });
+                const attempts = Number(doc.changeAttempts || 0) + 1;
+                const patch = { lastChangeError: e.message, changeAttempts: attempts };
+                let shown = e.userMessage || e.message, note = '';
+                if (e && e.exportFailure) {
+                    if (attempts >= this.maxExportAttempts() && row && !row.IPTAL && !row.IADE) {
+                        // Guncel PDF uretilemedi; yeni hali kabul edilir, bir daha denenmez.
+                        Object.assign(patch, { fingerprint: fingerprint(row), pendingFingerprint: null, pendingSince: null, nextChangeRetryAt: null, changeAttempts: 0 });
+                        shown += ' Güncel PDF için otomatik deneme durduruldu.';
+                        note = ` (${attempts}. deneme; otomatik deneme durduruldu)`;
+                    } else {
+                        const ms = this.nextRetryDelayMs(attempts);
+                        patch.nextChangeRetryAt = new Date(Date.now() + ms).toISOString();
+                        note = ` (${attempts}. deneme; sonraki deneme ${Math.round(ms / 60000)} dk sonra)`;
+                    }
+                }
+                this.state.setDoc(doc.key, patch);
+                this.lastError = shown;
+                this.log('ERROR', `${doc.belgeNo || doc.ind} degisiklik/iptal islenemedi: ${e.message}${note}`);
+                this.uiLog({ status: 'failed', name: doc.contactName || 'e-Fatura PDF', evrak: doc.belgeNo || String(doc.ind), error: `Değişiklik/iptal işlenemedi: ${shown}` });
                 results.push({ belgeNo: doc.belgeNo, error: e.message });
                 break;
             }
@@ -707,15 +782,8 @@ class Integration {
                     if (result.paused) break;
                     cursor = Number(row.IND);
                 } catch (e) {
-                    const itemKey = this.documentKey(ctx, row);
-                    const previous = this.state.doc(itemKey) || {};
-                    this.state.setDoc(itemKey, { status: 'error', attempts: Number(previous.attempts || 0) + 1, lastError: e.message });
-                    this.lastError = e.message;
                     // Ayni hata her taramada tekrarlanir (ornegin dizayn yok); log bir kez yazilsin.
-                    if (previous.lastError !== e.message) {
-                        this.log('ERROR', `${row.BELGENO} islenemedi: ${e.message}`);
-                        this.uiLog({ status: 'failed', name: 'e-Fatura PDF', evrak: row.BELGENO, error: e.message });
-                    }
+                    this.recordFailure(this.documentKey(ctx, row), row, e);
                     results.push({ belgeNo: row.BELGENO, error: e.message });
                     cursor = Number(row.IND);
                     break;
@@ -741,6 +809,32 @@ class Integration {
             .catch(() => this.taskReady);
     }
 
+    // Ayarlar ekrani: kullanicinin sectigi XSLT'yi dogru adla dizaynlar klasorune yazar.
+    saveDesign(kind, buf, originalName) {
+        const names = designStore.saveDesign(this.designsDir, kind, buf, originalName);
+        this.log('INFO', `dizayn kaydedildi: ${names.join(', ')} (${buf.length} bayt)`);
+        return names;
+    }
+
+    // Yonetici gorevini yukseltilmis (UAC) PowerShell ile kurar; bitince durumu tazeler.
+    // PowerShell 2.0 uyumlu: yalniz Start-Process -Verb RunAs -Wait. Yol ortam degiskeniyle
+    // gecer (bosluklu Program Files yolunda tirnak sorunu olmasin; komutta cift tirnak yok).
+    setupTask() {
+        const script = path.join(this.host.integrationDir, 'tools', 'install-task.ps1');
+        if (!fs.existsSync(script)) return Promise.reject(new Error('Kurulum dosyası bulunamadı.'));
+        const cmd = "$a = '-NoProfile -ExecutionPolicy Bypass -File ' + [char]34 + $env:VEGA_TASK_SCRIPT + [char]34; "
+            + 'Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList $a';
+        return new Promise((resolve, reject) => {
+            require('child_process').execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
+                { windowsHide: true, timeout: 180000, env: { ...process.env, VEGA_TASK_SCRIPT: script } },
+                err => err ? reject(new Error('Kurulum onaylanmadı. İzin penceresinde Evet deyin.')) : resolve());
+        }).then(() => this.refreshTaskState()).then(v => {
+            if (v !== true) throw new Error('Kurulum tamamlanamadı. Tekrar deneyin ve açılan pencerede Evet deyin.');
+            this.log('INFO', 'yonetici gorevi kuruldu');
+            return true;
+        });
+    }
+
     start() {
         if (this.timer) return;
         this.refreshTaskState();
@@ -763,9 +857,16 @@ class Integration {
         else if (this.taskReady === false) task = 'kurulum-gerekli';
         let designs = [];
         try { designs = fs.readdirSync(this.designsDir).filter(f => /\.xslt$/i.test(f)); } catch { /* klasor yok */ }
+        let consoleFound = false;
+        try { exporter.findConsoleDir(this.settings.consoleDir); consoleFound = true; } catch { /* bulunamadi */ }
         return {
             ...this.enabledInfo(),
             designs,
+            designReady: {
+                invoice: renderer.hasAnyDesign(this.designsDir, 'efatura'),
+                earchive: renderer.hasAnyDesign(this.designsDir, 'earsiv'),
+            },
+            consoleFound,
             logFile: this.logFile,
             running: !!this.timer,
             busy: this.running,

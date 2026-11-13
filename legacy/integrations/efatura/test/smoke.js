@@ -243,6 +243,131 @@ async function main() {
     } finally {
         fs.rmSync(cursorDir, { recursive: true, force: true });
     }
+    // Konsol 0 ile cikip dump uretmezse: baska adla yazilan UBL kabul, kanitsiz/yanlis fatura red,
+    // hata kisa kullanici metni + tam teknik dokum tasir.
+    {
+        const consoleDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vega-efatura-console-'));
+        try {
+            const tmp = path.join(consoleDir, 'temp');
+            fs.mkdirSync(tmp);
+            fs.mkdirSync(path.join(consoleDir, 'logs'));
+            const dirs = exporter.searchDirs(consoleDir);
+            assert.ok(dirs.includes(path.resolve(tmp)) && dirs.includes(path.resolve(consoleDir)));
+            const want = 'TEST2026000000001', wantUuid = '00000000-0000-0000-0000-000000000001';
+            assert.equal(exporter.isInvoiceXml(xml), true);
+            assert.equal(exporter.isInvoiceXml('<?xml version="1.0"?><!-- x --><Config><ID>A</ID></Config>'), false);
+            assert.equal(exporter.isInvoiceXml('not xml'), false);
+            // Siki eslesme: numara tutmali; numarasizsa ETTN dolu ve esit olmali.
+            assert.equal(exporter.matchesInvoiceStrict(xml, want, ''), true);
+            assert.equal(exporter.matchesInvoiceStrict(xml, 'BASKA', ''), false);
+            const blank = xml.replace('<cbc:ID>TEST2026000000001</cbc:ID>', '<cbc:ID />');
+            assert.equal(exporter.matchesInvoiceStrict(blank, 'X', ''), false);
+            assert.equal(exporter.matchesInvoiceStrict(blank, 'X', wantUuid), true);
+            assert.equal(exporter.matchesInvoiceStrict(blank, 'X', '11111111-0000-0000-0000-000000000001'), false);
+
+            const logDate = new Date(), pad = n => String(n).padStart(2, '0');
+            const stamp = `${logDate.getFullYear()}-${pad(logDate.getMonth() + 1)}-${pad(logDate.getDate())} ${pad(logDate.getHours())}:${pad(logDate.getMinutes())}:${pad(logDate.getSeconds())}`;
+            fs.writeFileSync(path.join(consoleDir, 'logs', stamp.slice(0, 10) + '.log'),
+                `2000-01-01 00:00:00 INFO eski satir\n${stamp} INFO step 1 basladi\n${stamp} WARN ILAC_TIBBICIHAZ atlandi\n`);
+            const tail = exporter.vegaLogTail(consoleDir, Date.now() - 60000, 6);
+            assert.ok(tail.includes('ILAC_TIBBICIHAZ atlandi') && !tail.includes('eski satir'), tail);
+
+            // 1) Bos klasor, konsol 0 ile cikmis: bekleme kisalir, no-xml + tani.
+            const before = exporter.listXmlFiles(dirs);
+            const exited = { exitedAt: Date.now() - 1000, exitCode: 0 };
+            await assert.rejects(
+                exporter.waitForXml(dirs, before, Date.now() - 500, 5000, want, wantUuid, { ind: 8752, consoleDir, proc: exited, graceMs: 0 }),
+                e => e instanceof exporter.ExportError && e.kind === 'no-xml' && e.exportFailure
+                    && e.userMessage.includes('tıbbi cihaz') && !e.userMessage.includes('8752')
+                    && e.message.includes('IND 8752') && e.message.includes('konsol cikis kodu 0')
+                    && e.message.includes('ILAC_TIBBICIHAZ atlandi'));
+
+            // 2) Baska adla yazilmis, ID'si eslesen UBL kabul edilir.
+            const startedAt = Date.now() - 1000;
+            fs.writeFileSync(path.join(tmp, 'fatura-8752.xml'), xml);
+            const hit = await exporter.waitForXml(dirs, before, startedAt, 5000, want, wantUuid, { proc: {}, graceMs: 0 });
+            assert.equal(path.basename(hit.file), 'fatura-8752.xml');
+            assert.equal(exporter.invoiceId(hit.xml), want);
+
+            // 3) Baska faturanin UBL'si (ya da Invoice olmayan xml) asla kabul edilmez.
+            fs.unlinkSync(path.join(tmp, 'fatura-8752.xml'));
+            const before3 = exporter.listXmlFiles(dirs);
+            fs.writeFileSync(path.join(tmp, 'baska.xml'), xml);
+            await assert.rejects(
+                exporter.waitForXml(dirs, before3, Date.now() - 500, 5000, 'EXP2026000000999', '', { proc: { exitedAt: Date.now() - 1000, exitCode: 0 }, graceMs: 0 }),
+                e => e.kind === 'mismatch' && e.userMessage.includes('başka bir faturanın') && e.message.includes('baska.xml'));
+            // Kok Invoice olmayan xml, ID'si tutsa bile kabul edilmez.
+            fs.unlinkSync(path.join(tmp, 'baska.xml'));
+            const before3b = exporter.listXmlFiles(dirs);
+            fs.writeFileSync(path.join(tmp, 'ayar.xml'), '<Config><ID>' + want + '</ID></Config>');
+            await assert.rejects(
+                exporter.waitForXml(dirs, before3b, Date.now() - 500, 5000, want, '', { proc: { exitedAt: Date.now() - 1000, exitCode: 0 }, graceMs: 0 }),
+                e => e.kind === 'no-xml' && e.message.includes('ayar.xml(kok=Config'));
+        } finally {
+            fs.rmSync(consoleDir, { recursive: true, force: true });
+        }
+    }
+
+    // Konsol hatasi: kullaniciya kisa metin, loga tam dokum; artan aralikla sinirli deneme, sonra vazgec.
+    {
+        const retryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vega-efatura-retry-'));
+        try {
+            const ctx = { firmaNo: '0103', donemNo: '0015' };
+            const ui = [];
+            const integration = new Integration({
+                manifest: { settings: {} }, dataDir: retryDir, integrationDir: root,
+                log: entry => ui.push(entry),
+                gate: () => ({ ok: true }),
+            });
+            const row = { ...baseRow, IND: 8752, BELGENO: 'NRT2026000000421' };
+            const itemKey = integration.documentKey(ctx, row);
+            const fail = () => new exporter.ExportError('no-xml', 'Vega UBL uretilmedi (IND 8752, ETTN X, konsol cikis kodu 0). yeni xml dosyasi olusmadi');
+            integration.recordFailure(itemKey, row, fail());
+            let doc = integration.state.doc(itemKey);
+            assert.equal(doc.status, 'error');
+            assert.equal(doc.attempts, 1);
+            assert.ok(Date.parse(doc.nextRetryAt) > Date.now() + 100000, 'ilk bekleme ~2 dk');
+            assert.equal(ui.length, 1);
+            assert.ok(ui[0].error.startsWith('Vega bu faturanın e-belgesini üretmedi'));
+            assert.ok(!/IND|ETTN|konsol/.test(ui[0].error), 'ekranda teknik dokum olmamali');
+            assert.ok(fs.readFileSync(integration.logFile, 'utf8').includes('konsol cikis kodu 0'), 'log tam dokumu icermeli');
+            // Bekleme sirasinda yeniden deneme konsolu calistirmaz.
+            assert.deepEqual(await integration.processOne(ctx, row), { skipped: 'bekleme', belgeNo: row.BELGENO });
+            // Sure dolunca (gecmise cek) tekrar denenir; artan aralik.
+            integration.state.setDoc(itemKey, { nextRetryAt: new Date(Date.now() - 1000).toISOString() });
+            integration.recordFailure(itemKey, row, fail());
+            integration.recordFailure(itemKey, row, fail());
+            doc = integration.state.doc(itemKey);
+            assert.equal(doc.status, 'error');
+            assert.ok(Date.parse(doc.nextRetryAt) > Date.now() + 25 * 60000, '3. hatadan sonra ~30 dk');
+            assert.equal(ui.length, 1, 'ayni kullanici metni tekrar yazilmaz');
+            // 4. hata: vazgecilir, kullaniciya bir kez bildirilir, bir daha denenmez.
+            integration.recordFailure(itemKey, row, fail());
+            doc = integration.state.doc(itemKey);
+            assert.equal(doc.status, 'gaveup');
+            assert.equal(doc.nextRetryAt, null);
+            assert.equal(ui.length, 2);
+            assert.ok(ui[1].error.includes('otomatik deneme durduruldu'));
+            assert.deepEqual(await integration.processOne(ctx, row), { skipped: 'gaveup', belgeNo: row.BELGENO });
+            // Yoğun trafik sirasi vazgecilen faturayi yeniden siraya almaz.
+            const origReady = db.readyDocuments;
+            db.readyDocuments = async () => [row];
+            integration.state.init('F0103D0015', 0);
+            assert.equal(await integration.enqueueNew({}, ctx, 'F0103D0015', integration.state.context('F0103D0015')), 0);
+            db.readyDocuments = origReady;
+            // Elle "yeniden dene": gaveup -> error, sayac sifir.
+            assert.equal(integration.retryGivenUp(), 1);
+            assert.equal(integration.state.doc(itemKey).status, 'error');
+            assert.equal(integration.state.doc(itemKey).attempts, 0);
+            // Konsol hatasi olmayan hata (dizayn yok vb.) sinirlanmaz.
+            const k2 = integration.documentKey(ctx, { IND: 5 });
+            for (let i = 0; i < 6; i++) integration.recordFailure(k2, { BELGENO: 'X' }, new Error('dizayn yok'));
+            assert.equal(integration.state.doc(k2).status, 'error');
+            assert.equal(integration.state.doc(k2).nextRetryAt, undefined);
+        } finally {
+            fs.rmSync(retryDir, { recursive: true, force: true });
+        }
+    }
     console.log('efatura smoke: OK');
 }
 

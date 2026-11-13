@@ -504,3 +504,18 @@ textarea { min-height: 100px; resize: vertical; line-height: 1.5; }
 .tpl-badge.ok { background: var(--primary-soft); color: var(--primary); }
 .tpl-badge.wait { background: var(--warn-soft); color: var(--warn); }
 .tpl-badge.bad { background: var(--danger-soft); color: var(--danger); }
+
+/* e-Fatura kurulum satırları: solda durum işareti, sağda tek eylem */
+.ef-steps { margin: 8px 0 4px; border: 1px solid var(--line); border-radius: var(--radius); }
+.ef-step { display: flex; align-items: center; gap: 10px; padding: 9px 12px; font-size: 14px; }
+.ef-step + .ef-step { border-top: 1px solid var(--line); }
+.ef-mark { flex: none; width: 18px; text-align: center; font-weight: 700; color: var(--muted-2); }
+.ef-mark::before { content: '·'; }
+.ef-step.ok .ef-mark { color: var(--primary); }
+.ef-step.ok .ef-mark::before { content: '✓'; }
+.ef-step.bad .ef-mark { color: var(--danger); }
+.ef-step.bad .ef-mark::before { content: '✗'; }
+.ef-name { flex: 1; min-width: 0; color: var(--text); }
+.ef-val { font-size: 13px; color: var(--muted); text-align: right; }
+.ef-step.ok .ef-val { color: var(--primary); }
+.ef-step.bad .ef-val { color: var(--danger); }

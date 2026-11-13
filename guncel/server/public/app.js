@@ -869,7 +869,7 @@ function renderWaCard(a) {
         state = 'Kısıtlandı (403)'; stateCls = 'bad';
         const until = new Date(a.forbidden.until).toLocaleString('tr-TR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
         body = `<p class="nophone" style="font-size:12.5px">WhatsApp bu numarayı kısıtladı. Otomatik bağlanma durduruldu; numarayı dövmemek için ${esc(until)} öncesi tekrar denenmez.</p>
-                <p class="muted" style="font-size:12px">Telefonda WhatsApp'ı açıp numaranın durumuna bakın. "Sıfırla"ya basmayın — yeni QR yeni cihaz bağlantısı demek.</p>`;
+                <p class="muted" style="font-size:12px">Telefonda WhatsApp'ı kontrol edin. "Sıfırla"ya basmayın — yeni QR yeni cihaz demek.</p>`;
     } else if (a.qrImage) {
         state = 'QR bekliyor'; stateCls = '';
         body = `<img src="${a.qrImage}" alt="QR" />
@@ -1081,6 +1081,34 @@ async function openSettings() {
 }
 
 // e-Fatura PDF: yalnız entegrasyon kuruluysa görünür; varsayılan kapalı.
+// Ekran dört durum satırından oluşur (program / e-Fatura dizaynı / e-Arşiv dizaynı / kurulum);
+// eksik olan satırın yanında tek düğme çıkar.
+let efState = null;
+
+function efRow(id, ok, text) {
+    const el = $(id);
+    el.classList.toggle('ok', ok === true);
+    el.classList.toggle('bad', ok === false);
+    el.querySelector('.ef-val').textContent = text;
+}
+
+// Açma kutusu işaretliyken eksik adım varsa net uyarı; engellemez.
+function efRenderWarn() {
+    const ef = efState;
+    const lines = [];
+    if (ef && $('ef_enabled').checked) {
+        const dz = ef.designReady || {};
+        if (!ef.consoleFound) lines.push('Vega e-Fatura programı bulunamadı. Faturalar gönderilmez.');
+        if (!dz.invoice) lines.push('Dizayn seçilmeden faturalar gönderilmez.');
+        else if (!dz.earchive) lines.push('e-Arşiv dizaynı seçilmeden e-Arşiv faturaları gönderilmez.');
+        if (ef.task === 'kurulum-gerekli') lines.push('Kurulum tamamlanmadan faturalar gönderilmez.');
+    }
+    const w = $('ef_warn');
+    w.style.whiteSpace = 'pre-line';
+    w.textContent = lines.join('\n');
+    return lines.length;
+}
+
 async function loadEfatura() {
     $('ef_result').style.display = 'none';
     try {
@@ -1088,20 +1116,34 @@ async function loadEfatura() {
         const ef = r.success && (r.data || []).find(x => x.id === 'efatura');
         $('ef_wrap').classList.toggle('hidden', !ef);
         if (!ef) return;
+        efState = ef;
         $('ef_enabled').checked = !!ef.enabled;
         $('ef_test').checked = !!ef.testPhone;
-        if (ef.testPhone) $('ef_testPhone').value = ef.testPhone;
+        if (ef.testPhone) { $('ef_testPhone').value = ef.testPhone; $('ef_adv').open = true; }
         toggleEfTest();
-        $('ef_sum').textContent = (ef.enabled ? 'açık' : 'kapalı') + (ef.testPhone ? ' · TEST MODU' : '');
-        const d = ef.designs || [];
-        const lines = [
-            d.length ? 'Dizayn: ' + d.join(', ') : '⚠ Dizayn yok — klasöre invoice.xslt / earchive.xslt koyun, yoksa gönderilmez.',
-            'Birden fazla firma: invoice_<VKN>.xslt, earchive_<VKN>.xslt',
-        ];
+
+        const dz = ef.designReady || {};
+        efRow('ef_rConsole', !!ef.consoleFound, ef.consoleFound ? 'bulundu' : 'bulunamadı');
+        efRow('ef_rInvoice', !!dz.invoice, dz.invoice ? 'hazır' : 'seçilmedi');
+        efRow('ef_rEarchive', !!dz.earchive, dz.earchive ? 'hazır' : 'seçilmedi');
+        for (const [btn, ready] of [['ef_pickInvoice', dz.invoice], ['ef_pickEarchive', dz.earchive]]) {
+            $(btn).textContent = ready ? 'Değiştir' : 'Dizayn seç';
+            $(btn).classList.toggle('green', !ready);
+            $(btn).classList.toggle('ghost', !!ready);
+        }
+        const tk = ef.task;
+        efRow('ef_rTask', tk === 'hazir' ? true : (tk === 'kurulum-gerekli' ? false : null),
+            tk === 'hazir' ? 'hazır' : (tk === 'kurulum-gerekli' ? 'eksik' : 'kontrol ediliyor'));
+        $('ef_setup').classList.toggle('hidden', tk !== 'kurulum-gerekli');
+
+        const missing = efRenderWarn();
+        $('ef_sum').textContent = (ef.enabled ? 'açık' : 'kapalı')
+            + (ef.enabled && missing ? ' · eksik var' : '') + (ef.testPhone ? ' · TEST MODU' : '');
+
+        const lines = [];
         if (ef.error) lines.push('⚠ ' + ef.error);
-        if (ef.task === 'kurulum-gerekli') lines.push('⚠ Yönetici görevi yok: integrations\\efatura\\tools\\setup-task.cmd');
         if (ef.testPhone) {
-            lines.push('⚠ TEST MODU AÇIK: tüm PDF\'ler ' + ef.testPhone + ' numarasına gider, cariye gitmez'
+            lines.push('⚠ TEST MODU AÇIK: PDF\'ler ' + ef.testPhone + ' numarasına gidiyor, müşteriye gitmiyor'
                 + (ef.testUntil ? ' — ' + new Date(ef.testUntil).toLocaleString('tr-TR') + ' tarihinde kendiliğinden kapanır.' : ' (süresiz).'));
         }
         if (ef.enabled && ef.lastError) lines.push('Son hata: ' + ef.lastError);
@@ -1115,6 +1157,51 @@ function toggleEfTest() {
     $('ef_testFields').style.display = $('ef_test').checked ? '' : 'none';
 }
 $('ef_test').onchange = toggleEfTest;
+$('ef_enabled').onchange = efRenderWarn;
+
+function efMsg(ok, text) {
+    const box = $('ef_result');
+    box.style.display = ''; box.className = ok ? 'hint ok' : 'err'; box.textContent = text;
+}
+
+// Dizayn seç: dosya seçici → ham bayt sunucuya → sunucu doğru adla kaydeder.
+let efPickKind = '';
+function efPick(kind) {
+    efPickKind = kind;
+    $('ef_file').value = '';
+    $('ef_file').click();
+}
+$('ef_pickInvoice').onclick = () => efPick('invoice');
+$('ef_pickEarchive').onclick = () => efPick('earchive');
+$('ef_file').onchange = async () => {
+    const file = $('ef_file').files && $('ef_file').files[0];
+    const kind = efPickKind;
+    if (!file || !kind) return;
+    const label = kind === 'invoice' ? 'e-Fatura' : 'e-Arşiv';
+    if (file.size > 3 * 1024 * 1024) { efMsg(false, 'Dosya çok büyük. Doğru dizayn dosyasını seçin.'); return; }
+    try {
+        const r = await api('/integrations/efatura/design?kind=' + encodeURIComponent(kind) + '&name=' + encodeURIComponent(file.name), {
+            method: 'POST', headers: { 'Content-Type': 'application/octet-stream' },
+            body: await file.arrayBuffer(),
+        });
+        await loadEfatura();
+        efMsg(!!r.success, r.success ? '✓ ' + label + ' dizaynı hazır.' : (r.message || 'Dizayn kaydedilemedi.'));
+    } catch (e) { efMsg(false, 'Hata: ' + e.message); }
+};
+
+// Kurulumu tamamla: Windows izin penceresi açılır; kullanıcı Evet der.
+$('ef_setup').onclick = async () => {
+    const btn = $('ef_setup');
+    btn.disabled = true;
+    const box = $('ef_result');
+    box.style.display = ''; box.className = 'hint'; box.textContent = 'Açılan izin penceresinde Evet deyin...';
+    try {
+        const r = await api('/integrations/efatura/setup-task', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        await loadEfatura();
+        efMsg(!!r.success, r.success ? '✓ Kurulum tamamlandı.' : (r.message || 'Kurulum tamamlanamadı.'));
+    } catch (e) { efMsg(false, 'Hata: ' + e.message); }
+    btn.disabled = false;
+};
 
 $('ef_save').onclick = async () => {
     const box = $('ef_result');
@@ -1798,6 +1885,7 @@ async function loadWatcherConfig() {
     $('wc_slowMax').value = s.slowMaxMin ?? 15;
     $('wc_slowStart').value = s.slowStart || '08:00';
     $('wc_slowEnd').value = s.slowEnd || '20:00';
+    $('wc_adv').open = s.slowMode === true; $('wc_advState').textContent = s.slowMode === true ? '· yoğun trafik modu açık' : '';
     mountTemplateEditor($('wc_editTemplate'), ['{firma}', '{evrak}', '{eskiTutar}', '{yeniTutar}', '{tarih}', '{bakiye}', '{durum}']);
     renderWatcherRules(s.rules || []);
     renderWatcherState(s);
@@ -1879,8 +1967,8 @@ function createRuleCard(rule, open) {
                     <div class="row">
                         <div class="field"><label>Yön</label>
                             <select class="rc_dir">
-                                <option value="alacak">Tahsilat / ödeme (ALACAK)</option>
-                                <option value="borc">Fatura / borçlandırma (BORÇ)</option>
+                                <option value="alacak">Tahsilat / ödeme</option>
+                                <option value="borc">Fatura / borçlandırma</option>
                                 <option value="any">Her ikisi</option>
                             </select>
                         </div>
@@ -2566,7 +2654,7 @@ $('msgModalClose').onclick = () => $('msgModal').classList.add('hidden');
 //  Bakiye / Borç Hatırlatma (periyodik)
 // ═══════════════════════════════════════════════════════════════════════════
 const RM_VARS = ['{firma}', '{ad}', '{bakiye}', '{kalan}', '{durum}', '{vade}', '{vadeNot}', '{gecikmeGun}', '{enEskiVade}'];
-const RM_TYPE_LABEL = { anyBalance: 'Bakiye hatırlatma (borçlular, vadesi gelmemiş)', overdueBuyer: 'Geciken borç hatırlatma (borçlular)' };
+const RM_TYPE_LABEL = { anyBalance: 'Borcu olanlara hatırlat', overdueBuyer: 'Geciken borç hatırlatma (borçlular)' };
 let rmLoaded = false;
 let rmLogTimer = null;
 
@@ -2671,7 +2759,7 @@ function createReminderCard(rem) {
                     <div><label>En az tutar (TL)</label><input class="rm_min" type="number" min="0" value="${Number(rem.minAmount) || 0}" /></div>
                     <div><label>Varsayılan vade günü</label><input class="rm_vade" type="number" min="0" value="${Number(rem.vadeGunDefault) || 90}" /></div>
                 </div>
-                <label class="check" style="margin-top:8px"><input type="checkbox" class="rm_onlySms" ${rem.onlySmsGonder ? 'checked' : ''} /> Yalnız "SMS Gönder" izni olanlara</label>
+                <label class="check" style="margin-top:8px"><input type="checkbox" class="rm_onlySms" ${rem.onlySmsGonder ? 'checked' : ''} /> Yalnız mesaj izni olanlara</label>
                 <label class="check"><input type="checkbox" class="rm_verify" ${rem.verifyOnWhatsApp !== false ? 'checked' : ''} /> Numara WhatsApp'ta mı kontrol et</label>
                 <div class="field" style="margin-top:8px">
                     <label>Görsel / video</label>

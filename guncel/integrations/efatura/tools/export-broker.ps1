@@ -35,10 +35,13 @@ function Get-SearchDirs([string]$consoleDir) {
     return $out
 }
 
-function Get-DumpFiles($dirs) {
+# Konsol dosyayi normalde <ind>_dump.xml adiyla yazar; bazi fatura turlerinde
+# (ornegin ilac/tibbi cihaz) baska adla yazabilir. Bu yuzden her *.xml izlenir;
+# hangisinin kabul edilecegi asagida (Test-Candidate) kokune/ID'sine gore belirlenir.
+function Get-XmlFiles($dirs) {
     $files = @()
     foreach ($d in $dirs) {
-        $files += Get-ChildItem -LiteralPath $d -Filter '*_dump.xml' -File -ErrorAction SilentlyContinue
+        $files += Get-ChildItem -LiteralPath $d -Filter '*.xml' -File -ErrorAction SilentlyContinue
     }
     return $files
 }
@@ -69,11 +72,12 @@ function Get-VegaLogError([string]$consoleDir, [datetime]$since) {
 # Kok Invoice'in ID ve UUID'si. Bazi firmalarda Vega numarayi GIB'e gonderirken
 # verir; dump'ta <cbc:ID /> bos gelir. O zaman fatura ETTN (UUID) ile taninir.
 function Read-InvoiceKeys([string]$path) {
-    $keys = @{ ok=$false; id=''; uuid='' }
+    $keys = @{ ok=$false; id=''; uuid=''; root='' }
     try {
         $doc = New-Object Xml.XmlDocument
         $doc.Load($path)
         $keys.ok = $true
+        if ($doc.DocumentElement) { $keys.root = $doc.DocumentElement.LocalName }
         $node = $doc.SelectSingleNode('/*[local-name()="Invoice"]/*[local-name()="ID"][1]')
         if ($node) { $keys.id = $node.InnerText.Trim() }
         $node = $doc.SelectSingleNode('/*[local-name()="Invoice"]/*[local-name()="UUID"][1]')
@@ -87,6 +91,42 @@ function Test-InvoiceMatch($keys, [string]$belgeNo, [string]$uuid) {
     if ($keys.id) { return $keys.id -eq $belgeNo }
     if (-not $uuid) { return $true }
     return $keys.uuid -ieq $uuid
+}
+
+# <ind>_dump.xml disindaki adlarda yalniz KANITLI eslesme kabul edilir: kok UBL
+# Invoice ve (ID = beklenen BELGENO) ya da (ID bos ve ETTN = beklenen ETTN).
+# Belirsiz durumda yanlis faturayi gondermektense hata vermek daha dogru.
+function Test-Candidate($file, $keys, [string]$belgeNo, [string]$uuid) {
+    if ($file.Name -like '*_dump.xml') { return (Test-InvoiceMatch $keys $belgeNo $uuid) }
+    if (-not $keys.ok -or $keys.root -ne 'Invoice') { return $false }
+    if ($keys.id) { return ($keys.id -eq $belgeNo) }
+    if (-not $uuid) { return $false }
+    return ($keys.uuid -ieq $uuid)
+}
+
+# Tani: konsol basladiktan sonra Vega loguna yazilan son satirlar (istisna olmasa da).
+# Konsol "dump yazmadan 0 ile cikarsa" sebep genelde buradaki adim/uyari satirindadir.
+function Get-VegaLogTail([string]$consoleDir, [datetime]$since, [int]$count) {
+    try {
+        $file = Join-Path $consoleDir ('logs\{0}.log' -f (Get-Date -Format 'yyyy-MM-dd'))
+        if (-not (Test-Path -LiteralPath $file)) { return 'Vega log dosyasi yok: ' + $file }
+        $lines = @(Get-Content -LiteralPath $file -ErrorAction Stop | Select-Object -Last 300)
+        $out = @()
+        $on = $false
+        foreach ($line in $lines) {
+            $m = [regex]::Match($line, '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})')
+            if ($m.Success) {
+                $stamp = [datetime]::MinValue
+                $on = [datetime]::TryParseExact($m.Groups[1].Value, 'yyyy-MM-dd HH:mm:ss',
+                    [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$stamp) -and ($stamp -ge $since.AddSeconds(-5))
+            }
+            if ($on) { $out += (($line -replace '\s+', ' ').Trim()) }
+        }
+        if (-not $out.Count) { return 'Vega logunda bu calistirmaya ait satir yok' }
+        $out = @($out | Select-Object -Last $count)
+        $out = @($out | ForEach-Object { if ($_.Length -gt 220) { $_.Substring(0, 220) + '...' } else { $_ } })
+        return ($out -join ' || ')
+    } catch { return '' }
 }
 
 if (-not (Test-Path -LiteralPath $requestPath)) { exit 0 }
@@ -118,7 +158,7 @@ try {
     $searchDirs = Get-SearchDirs $consoleDir
     $started = Get-Date
     $before = @{}
-    foreach ($f in Get-DumpFiles $searchDirs) {
+    foreach ($f in Get-XmlFiles $searchDirs) {
         $before[$f.FullName] = "{0}:{1}" -f $f.Length,$f.LastWriteTimeUtc.Ticks
     }
 
@@ -151,14 +191,15 @@ try {
         Start-Sleep -Milliseconds 300
         $proc.Refresh()
         if ($proc.HasExited -and -not $exitedAt) { $exitedAt = Get-Date }
-        foreach ($f in Get-DumpFiles $searchDirs) {
+        foreach ($f in Get-XmlFiles $searchDirs) {
             $sig = "{0}:{1}" -f $f.Length,$f.LastWriteTimeUtc.Ticks
             if ($f.Length -gt 0 -and $f.LastWriteTime -ge $started.AddSeconds(-2) -and $before[$f.FullName] -ne $sig) {
                 $before[$f.FullName] = $sig
                 $keys = Read-InvoiceKeys $f.FullName
                 $idText = if (-not $keys.ok) { 'okunamadi' } elseif ($keys.id) { $keys.id } else { 'bos' }
-                $found += ("{0}(ID={1}, ETTN={2})" -f $f.Name, $idText, $keys.uuid)
-                if (Test-InvoiceMatch $keys $expectedBelgeNo $expectedUuid) { $xml = $f.FullName; break }
+                $rootText = if ($keys.root) { $keys.root } else { '?' }
+                if ($found.Count -lt 12) { $found += ("{0}(kok={1}, ID={2}, ETTN={3})" -f $f.FullName, $rootText, $idText, $keys.uuid) }
+                if (Test-Candidate $f $keys $expectedBelgeNo $expectedUuid) { $xml = $f.FullName; break }
             }
         }
         # Konsol kapandiktan sonra dosyayi yazan baska bir surec olabilir; kisa
@@ -173,6 +214,8 @@ try {
         $detay = @()
         if ($found.Count) { $detay += ("uretilen dosyalar: " + ($found -join ', ')) }
         else { $detay += ("yeni dump dosyasi olusmadi (bakilan: " + ($searchDirs -join ', ') + ")") }
+        # Eslesmeyen dosya varsa bu "uretilmedi" degil "baska fatura/uyusmuyor" durumudur.
+        $failKind = if (($found -join ' ') -match 'kok=Invoice') { 'mismatch' } else { 'no-xml' }
         if ($consoleOut) {
             if ($consoleOut.Length -gt 300) { $consoleOut = $consoleOut.Substring(0, 300) + '...' }
             $detay += ("konsol ciktisi: " + $consoleOut)
@@ -181,8 +224,14 @@ try {
         if ($vegaLog) {
             if ($vegaLog.Length -gt 400) { $vegaLog = $vegaLog.Substring(0, 400) + '...' }
             $detay += ("Vega kaydi: " + $vegaLog)
+        } else {
+            # Istisna satiri yok: yine de bu calistirmanin son log satirlarini goster.
+            $tail = Get-VegaLogTail $consoleDir $started 6
+            if ($tail) { $detay += ("Vega log sonu: " + $tail) }
         }
         $kod = if ($proc.HasExited) { [string]$proc.ExitCode } else { 'calisiyor' }
+        $script:failKindOut = $failKind
+        $script:failDetailOut = ($detay -join ' | ')
         throw ("Vega UBL uretilmedi (IND {0}, beklenen {1}, ETTN {2}, konsol cikis kodu {3}). {4}" -f $indText, $expectedBelgeNo, $(if ($expectedUuid) { $expectedUuid } else { '?' }), $kod, ($detay -join ' | '))
     }
     $json = @{ ok=$true; xmlPath=$xml } | ConvertTo-Json -Compress
@@ -190,6 +239,6 @@ try {
 }
 catch {
     try { if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } } catch {}
-    $json = @{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress
+    $json = @{ ok=$false; error=$_.Exception.Message; kind=[string]$script:failKindOut; detail=[string]$script:failDetailOut } | ConvertTo-Json -Compress
     [IO.File]::WriteAllText($donePath, $json, [Text.UTF8Encoding]::new($false))
 }

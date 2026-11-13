@@ -17,35 +17,146 @@ function atomicJson(file, value) {
     fs.renameSync(tmp, file);
 }
 
-function listDumpFiles(tempDir) {
-    try {
-        return new Map(fs.readdirSync(tempDir)
-            .filter(n => /_dump\.xml$/i.test(n))
-            .map(n => {
-                const file = path.join(tempDir, n);
+// Konsol calistirildi ama kullanilabilir UBL cikmadiysa firlatilir. message teknik
+// ve tamdir (log dosyasina yazilir); userMessage ekranda gorunen kisa, duz Turkce
+// metindir. exportFailure=true: ayni faturayi sonsuz denememek icin index.js bu
+// hatalari artan aralikla sinirli sayida yeniden dener.
+class ExportError extends Error {
+    constructor(kind, message, userMessage) {
+        super(message);
+        this.name = 'ExportError';
+        this.exportFailure = true;
+        this.kind = kind;
+        this.userMessage = userMessage || ExportError.userMessageFor(kind);
+    }
+    static userMessageFor(kind) {
+        if (kind === 'mismatch') {
+            return 'Vega bu fatura yerine başka bir faturanın e-belgesini üretti (firma/dönem ayarı uyuşmuyor olabilir). Ayrıntı: efatura-log.txt';
+        }
+        if (kind === 'timeout') {
+            return 'Vega e-belgeyi süresinde üretemedi (görev yönetici yetkisiyle kurulu olmayabilir). Ayrıntı: efatura-log.txt';
+        }
+        return 'Vega bu faturanın e-belgesini üretmedi (özel fatura türü olabilir: tıbbi cihaz/ilaç). Ayrıntı: efatura-log.txt';
+    }
+}
+
+// Konsol dump'i normalde <konsol>\temp altina yazar; kurulumlara gore konsol klasorune
+// ya da TEMP'e de dusebilir. Broker (export-broker.ps1) ayni klasorlere bakar.
+function searchDirs(consoleDir) {
+    const out = [], seen = new Set();
+    for (const d of [path.join(consoleDir, 'temp'), consoleDir, os.tmpdir()]) {
+        if (!d) continue;
+        const key = path.resolve(d).toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(path.resolve(d));
+    }
+    return out;
+}
+
+// Klasorlerdeki TUM *.xml dosyalari (ad ve imza). Konsol dump'i <ind>_dump.xml'den
+// baska adla da yazabilir; hangisinin kabul edilecegine icerik karar verir.
+function listXmlFiles(dirs) {
+    const out = new Map();
+    for (const dir of [].concat(dirs)) {
+        let names;
+        try { names = fs.readdirSync(dir); } catch { continue; }
+        for (const n of names) {
+            if (!/\.xml$/i.test(n)) continue;
+            const file = path.join(dir, n);
+            try {
                 const s = fs.statSync(file);
-                return [file, `${s.size}:${s.mtimeMs}`];
-            }));
-    } catch { return new Map(); }
+                if (s.isFile()) out.set(file, `${s.size}:${s.mtimeMs}`);
+            } catch { /* dosya kayboldu */ }
+        }
+    }
+    return out;
 }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-async function waitForXml(tempDir, before, startedAt, timeoutMs, expectedBelgeNo, expectedUuid) {
+// Kok eleman adi (on ek olmadan). Prolog/yorumlar atlanir; XML degilse ''.
+function xmlRootName(xml) {
+    const s = String(xml || '').replace(/^﻿/, '').replace(/<\?[\s\S]*?\?>/g, '').replace(/<!--[\s\S]*?-->/g, '');
+    const m = s.match(/<\s*(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)/);
+    return m ? m[1] : '';
+}
+
+function isInvoiceXml(xml) { return xmlRootName(xml) === 'Invoice'; }
+
+// <ind>_dump.xml disindaki adlar icin KANITLI eslesme: kok UBL Invoice ve
+// (ID = beklenen BELGENO) ya da (ID bos ve ETTN = beklenen ETTN). Belirsizse kabul
+// edilmez: yanlis faturayi musteriye gondermektense hata vermek daha dogru.
+function matchesInvoiceStrict(xml, expectedBelgeNo, expectedUuid) {
+    if (!isInvoiceXml(xml)) return false;
+    const id = invoiceId(xml);
+    if (id) return id === expectedBelgeNo;
+    const want = String(expectedUuid || '').trim().toLowerCase();
+    return !!want && invoiceUuid(xml).toLowerCase() === want;
+}
+
+// Tani: konsol basladiktan sonra Vega NLog dosyasina (logs\yyyy-MM-dd.log) yazilan
+// son satirlar. Istisna olmasa da "dump yazmadan 0 ile cikis" sebebi cogunlukla orada.
+function vegaLogTail(consoleDir, sinceMs, count = 6) {
+    try {
+        const d = new Date();
+        const pad = n => String(n).padStart(2, '0');
+        const file = path.join(consoleDir, 'logs', `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}.log`);
+        if (!fs.existsSync(file)) return `Vega log dosyasi yok: ${file}`;
+        const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).slice(-300);
+        const out = [];
+        let on = false;
+        for (const line of lines) {
+            const m = line.match(/^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})/);
+            if (m) on = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() >= sinceMs - 5000;
+            if (on) out.push(line.replace(/\s+/g, ' ').trim());
+        }
+        if (!out.length) return 'Vega logunda bu calistirmaya ait satir yok';
+        return out.slice(-count).map(l => (l.length > 220 ? l.slice(0, 220) + '...' : l)).join(' || ');
+    } catch { return ''; }
+}
+
+// proc: { exitedAt, exitCode } — konsol kapandiktan 20 sn sonra beklemeyi birak
+// (dosyayi baska surec yaziyor olabilir; ama 0 ile cikip hic dosya yoksa 2 dk bekleme).
+async function waitForXml(dirs, before, startedAt, timeoutMs, expectedBelgeNo, expectedUuid, info = {}) {
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-        for (const [file, sig] of listDumpFiles(tempDir)) {
-            if (before.get(file) === sig) continue;
+    const proc = info.proc || {};
+    const seen = [];
+    let sawInvoice = false;
+    const tried = new Map(before);
+    for (;;) {
+        for (const [file, sig] of listXmlFiles(dirs)) {
+            if (tried.get(file) === sig) continue;
             let st;
             try { st = fs.statSync(file); } catch { continue; }
             if (!st.size || st.mtimeMs < startedAt - 2000) continue;
             let xml;
             try { xml = fs.readFileSync(file, 'utf8'); } catch { continue; }
-            if (!expectedBelgeNo || matchesInvoice(xml, expectedBelgeNo, expectedUuid)) return { file, xml };
+            tried.set(file, sig);
+            const root = xmlRootName(xml);
+            if (root === 'Invoice') sawInvoice = true;
+            if (seen.length < 12) seen.push(`${file}(kok=${root || '?'}, ID=${invoiceId(xml) || 'bos'}, ETTN=${invoiceUuid(xml) || ''})`);
+            const ok = /_dump\.xml$/i.test(file)
+                ? (!expectedBelgeNo || matchesInvoice(xml, expectedBelgeNo, expectedUuid))
+                : matchesInvoiceStrict(xml, expectedBelgeNo, expectedUuid);
+            if (ok) return { file, xml };
         }
+        const now = Date.now();
+        if (now >= deadline) break;
+        if (proc.exitedAt && now > proc.exitedAt + (info.graceMs == null ? 20000 : info.graceMs)) break;
         await sleep(300);
     }
-    throw new Error(`Vega UBL ${Math.round(timeoutMs / 1000)} sn icinde uretilmedi`);
+    const exited = !!proc.exitedAt;
+    const parts = [];
+    parts.push(seen.length ? `uretilen dosyalar: ${seen.join(', ')}` : `yeni xml dosyasi olusmadi (bakilan: ${[].concat(dirs).join(', ')})`);
+    if (info.consoleDir) {
+        const tail = vegaLogTail(info.consoleDir, startedAt, 6);
+        if (tail) parts.push(`Vega log sonu: ${tail}`);
+    }
+    const code = exited ? String(proc.exitCode) : 'calisiyor';
+    const head = `Vega UBL uretilmedi (IND ${info.ind || '?'}, beklenen ${expectedBelgeNo || '?'}, ETTN ${expectedUuid || '?'}, konsol cikis kodu ${code})`;
+    const kind = sawInvoice ? 'mismatch' : (exited ? 'no-xml' : 'timeout');
+    throw new ExportError(kind, `${head}. ${parts.join(' | ')}`);
 }
 
 // Gorev yukseltilmemis calisirsa Windows, requireAdministrator manifestli Vega
@@ -144,26 +255,32 @@ async function runViaTask({ taskName, dataDir, ind, expectedBelgeNo, expectedUui
         if (fs.existsSync(donePath)) {
             const done = JSON.parse(fs.readFileSync(donePath, 'utf8'));
             try { fs.unlinkSync(donePath); } catch { /* kritik degil */ }
-            if (!done.ok) throw new Error(friendlyTaskError(done.error));
+            if (!done.ok) {
+                if (done.kind === 'no-xml' || done.kind === 'mismatch') throw new ExportError(done.kind, String(done.error || ''));
+                throw new Error(friendlyTaskError(done.error));
+            }
             const xml = fs.readFileSync(done.xmlPath, 'utf8');
             if (!matchesInvoice(xml, expectedBelgeNo, expectedUuid)) {
-                throw new Error(`Vega e-Fatura firma/donem ayari uyusmuyor: beklenen ${expectedBelgeNo}, uretilen ${invoiceId(xml) || `(numarasiz, ETTN ${invoiceUuid(xml) || '?'})`}`);
+                throw new ExportError('mismatch', `Vega e-Fatura firma/donem ayari uyusmuyor: beklenen ${expectedBelgeNo}, uretilen ${invoiceId(xml) || `(numarasiz, ETTN ${invoiceUuid(xml) || '?'})`}`);
             }
             return { xmlPath: done.xmlPath, xml, mode: 'task' };
         }
         await sleep(350);
     }
-    throw new Error(`yuksek yetkili Vega export gorevi ${Math.round(timeoutMs / 1000)} sn icinde bitmedi`
+    throw new ExportError('timeout', `yuksek yetkili Vega export gorevi ${Math.round(timeoutMs / 1000)} sn icinde bitmedi`
         + ' (gorev yonetici yetkisiyle kayitli degilse tools\\setup-task.cmd dosyasini yonetici olarak calistirin)');
 }
 
 async function runDirect({ consoleDir, ind, expectedBelgeNo, expectedUuid, timeoutMs }) {
     const tempDir = path.join(consoleDir, 'temp');
     fs.mkdirSync(tempDir, { recursive: true });
-    const before = listDumpFiles(tempDir), startedAt = Date.now();
+    const dirs = searchDirs(consoleDir);
+    const before = listXmlFiles(dirs), startedAt = Date.now();
+    const proc = { exitedAt: null, exitCode: null };
     const child = spawn(path.join(consoleDir, EXE), [String(ind), 'einvoice'], {
         cwd: consoleDir, windowsHide: true, stdio: 'ignore',
     });
+    child.once('exit', code => { proc.exitedAt = Date.now(); proc.exitCode = code; });
     const processError = new Promise((_, reject) => child.once('error', e => reject(new Error(
         e.code === 'EACCES'
             ? 'Vega konsolu yonetici yetkisi istiyor. tools\\setup-task.cmd dosyasini bir kez calistirin.'
@@ -171,7 +288,7 @@ async function runDirect({ consoleDir, ind, expectedBelgeNo, expectedUuid, timeo
     ))));
     try {
         const result = await Promise.race([
-            waitForXml(tempDir, before, startedAt, timeoutMs, expectedBelgeNo, expectedUuid),
+            waitForXml(dirs, before, startedAt, timeoutMs, expectedBelgeNo, expectedUuid, { ind, consoleDir, proc }),
             processError,
         ]);
         return { xmlPath: result.file, xml: result.xml, mode: 'direct' };
@@ -208,4 +325,5 @@ function exportInvoice(opts) {
 module.exports = {
     exportInvoice, findConsoleDir, taskExists, invoiceId, invoiceUuid, matchesInvoice, fillInvoiceId,
     friendlyTaskError, cleanStaleDoneFiles, EXE,
+    ExportError, isInvoiceXml, matchesInvoiceStrict, listXmlFiles, waitForXml, vegaLogTail, searchDirs,
 };

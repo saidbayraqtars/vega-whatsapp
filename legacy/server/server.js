@@ -1480,6 +1480,31 @@ app.post('/api/integrations/efatura/open-folder', async (req, res) => {
     }
 });
 
+// Dizayn seç: istemci dosyanın ham baytlarını yollar, hedef ad sunucuda türden belirlenir
+// (?kind=invoice|earchive). İçerik XSLT değilse ya da büyükse reddedilir.
+app.post('/api/integrations/efatura/design', express.raw({ type: () => true, limit: '4mb' }), (req, res) => {
+    const ef = integrations.instance('efatura');
+    if (!ef || typeof ef.saveDesign !== 'function') return res.json({ success: false, message: 'e-Fatura entegrasyonu yüklü değil.' });
+    try {
+        const names = ef.saveDesign(String(req.query.kind || ''), Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0), String(req.query.name || ''));
+        res.json({ success: true, name: names[0], names });
+    } catch (e) {
+        res.json({ success: false, message: e.message });
+    }
+});
+
+// Yönetici görevini kur: UAC penceresi kullanıcıya çıkar, bitince durum yeniden okunur.
+app.post('/api/integrations/efatura/setup-task', async (req, res) => {
+    const ef = integrations.instance('efatura');
+    if (!ef || typeof ef.setupTask !== 'function') return res.json({ success: false, message: 'e-Fatura entegrasyonu yüklü değil.' });
+    try {
+        await ef.setupTask();
+        res.json({ success: true });
+    } catch (e) {
+        res.json({ success: false, message: e.message });
+    }
+});
+
 app.post('/api/integrations/:id/run', async (req, res) => {
     try {
         const result = await integrations.runNow(String(req.params.id || ''));

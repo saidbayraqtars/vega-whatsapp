@@ -24,7 +24,7 @@
     </div>
     <div class="card narrow">
         <h1>İlk Kurulum</h1>
-        <p class="sub" style="margin-top:6px">Vega veritabanı bağlantı bilgileri. Parola bu bilgisayarda şifreli saklanır.</p>
+        <p class="sub" style="margin-top:6px">Parola bu bilgisayarda şifreli saklanır.</p>
         <div class="row">
             <div class="field"><label>Sunucu</label><input id="su_server" value="localhost" /></div>
             <div class="field" style="flex:.5"><label>Port</label><input id="su_port" value="1433" /></div>
@@ -144,8 +144,8 @@
                         </select>
                     </div>
                     <label class="check"><input type="checkbox" id="wc_sendAlacakli" checked /> Alacaklı carilere de gönder (biz borçluyken)</label>
-                    <label class="check"><input type="checkbox" id="wc_onlySms" /> Yalnız "SMS Gönder" izni olanlara</label>
-                    <label class="check"><input type="checkbox" id="wc_allPhones" /> Karttaki tüm numaralara gönder</label>
+                    <label class="check"><input type="checkbox" id="wc_onlySms" /> Yalnız mesaj izni olanlara</label>
+                    <label class="check"><input type="checkbox" id="wc_allPhones" /> Cari kartındaki tüm telefonlara gönder</label>
 
                     <div class="sep"></div>
                     <label class="check"><input type="checkbox" id="wc_watchEdits" /> Belge <b>düzenlenince</b> "güncellendi" mesajı gönder</label>
@@ -155,20 +155,20 @@
                         <textarea id="wc_editTemplate" style="min-height:80px"></textarea>
                     </div>
 
-                    <div class="sep"></div>
-                    <label class="check"><input type="checkbox" id="wc_verify" checked /> Numara WhatsApp'ta mı kontrol et</label>
-                    <label class="check"><input type="checkbox" id="wc_typing" checked /> "Yazıyor..." göster</label>
-                    <div class="field" style="max-width:220px; margin-top:8px"><label>Tarama sıklığı (sn)</label><input id="wc_interval" type="number" value="30" min="10" /></div>
-
-                    <div class="sep"></div>
-                    <label class="check"><input type="checkbox" id="wc_slow" /> <b>Yoğun trafik modu</b> — mesajları sıraya al, uzun aralıklarla gönder (belge mesajı, e-Fatura PDF ve ShopStar bildirimleri tek sırada)</label>
-                    <div class="grid2" style="margin-top:8px">
-                        <div><label>Mesajlar arası en az (dk)</label><input id="wc_slowMin" type="number" min="1" max="120" value="5" /></div>
-                        <div><label>En çok (dk)</label><input id="wc_slowMax" type="number" min="1" max="240" value="15" /></div>
-                        <div><label>Gönderim başlangıç</label><input id="wc_slowStart" type="time" value="08:00" /></div>
-                        <div><label>Bitiş</label><input id="wc_slowEnd" type="time" value="20:00" /></div>
-                    </div>
-                    <div class="hint">Bekleme bu aralıkta rastgele seçilir. Sıra güne sığmıyorsa en aza yaklaşır, altına inmez. Bitiş saatinde gönderilemeyen mesajlar silinir. Günler Ayarlar'daki gönderim günlerinden gelir. Belge mesajı, e-Fatura PDF ve ShopStar (tahsilat + geciken taksit) aynı sırayı ve aynı bekleme saatini paylaşır; "Birikmiş mesajları temizle" hepsini siler.</div>
+                    <details class="adv" id="wc_adv">
+                        <summary>Gelişmiş <span class="muted" id="wc_advState"></span></summary>
+                        <label class="check"><input type="checkbox" id="wc_verify" checked /> Numara WhatsApp'ta mı kontrol et</label>
+                        <label class="check"><input type="checkbox" id="wc_typing" checked /> "Yazıyor..." göster</label>
+                        <div class="field" style="max-width:220px; margin-top:8px"><label>Tarama sıklığı (sn)</label><input id="wc_interval" type="number" value="30" min="10" /></div>
+                        <label class="check" style="margin-top:8px"><input type="checkbox" id="wc_slow" /> <b>Yoğun trafik modu</b> — mesajlar sırayla, uzun aralıklarla gider</label>
+                        <div class="grid2" style="margin-top:8px">
+                            <div><label>Mesajlar arası en az (dk)</label><input id="wc_slowMin" type="number" min="1" max="120" value="5" /></div>
+                            <div><label>En çok (dk)</label><input id="wc_slowMax" type="number" min="1" max="240" value="15" /></div>
+                            <div><label>Gönderim başlangıç</label><input id="wc_slowStart" type="time" value="08:00" /></div>
+                            <div><label>Bitiş</label><input id="wc_slowEnd" type="time" value="20:00" /></div>
+                        </div>
+                        <div class="hint">Belge mesajı, e-Fatura PDF ve ShopStar aynı sırayı kullanır; bitiş saatinde gönderilemeyenler silinir.</div>
+                    </details>
                 </div>
             </details>
 
@@ -268,7 +268,7 @@
                             <div class="field" style="flex:.6">
                                 <label>Müşteriye kaç gün kala?</label>
                                 <input id="vd_custDays" placeholder="3" />
-                                <div class="hint">Karttaki tüm numaralara (Tel 1/2/3)</div>
+                                <div class="hint">Cari kartındaki tüm telefonlara</div>
                             </div>
                         </div>
                         <div class="field">
@@ -293,14 +293,16 @@
                         <label class="check"><input type="checkbox" id="vd_portfoy" checked /> Çek/senette yalnız portföydekileri bildir (takas, ciro, tahsil, iade hariç)</label>
                         <label class="check"><input type="checkbox" id="vd_t_taksit" /> Taksit belgelerini de izle</label>
                         <label class="check"><input type="checkbox" id="vd_visaTaksit" checked /> Visa'da yalnız taksitli işlemleri al (peşin kart çekimini alma)</label>
+                        <label class="check"><input type="checkbox" id="vd_group" checked /> Aynı anda birden çok belge varsa tek mesajda topla</label>
+                        <label class="check" style="margin-top:8px"><input type="checkbox" id="vd_respectWindow" /> Gönderim günlerine/saatlerine uy</label>
+                        <label class="check"><input type="checkbox" id="vd_typing" /> "Yazıyor..." göster</label>
                         <div class="field" style="margin-top:8px">
-                            <label>Vega'da vadesi olmayan kart satışları (vade = işlem günü)</label>
+                            <label>Kart satışlarında vade <span class="muted">(boşsa bu satışlar alınmaz)</span></label>
                             <div class="grid2">
-                                <div><input id="vd_ruleFirst" type="number" min="0" max="365" placeholder="boş = alma" /><div class="hint">Banka ilk ödemeyi kaç gün sonra yapar</div></div>
-                                <div><input id="vd_ruleEvery" type="number" min="0" max="120" value="30" /><div class="hint">Taksitler kaç gün arayla · 0 = hepsi birden</div></div>
+                                <div><input id="vd_ruleFirst" type="number" min="0" max="365" placeholder="boş = alma" /><div class="hint">İlk ödeme kaç gün sonra</div></div>
+                                <div><input id="vd_ruleEvery" type="number" min="0" max="120" value="30" /><div class="hint">Taksit arası gün · 0 = hepsi birden</div></div>
                             </div>
                         </div>
-                        <label class="check"><input type="checkbox" id="vd_group" checked /> Aynı anda birden çok belge varsa tek mesajda topla</label>
                         <div class="field" style="margin-top:8px"><label>Toplu mesaj başlığı</label><textarea id="vd_headerTemplate" style="min-height:56px"></textarea></div>
                         <div class="field"><label>Toplu mesajda her belge satırı</label><textarea id="vd_lineTemplate" style="min-height:50px"></textarea></div>
                         <div class="grid2">
@@ -308,8 +310,6 @@
                             <div><label>Bildirim saati — bitiş</label><input id="vd_toHour" type="number" min="0" max="23" value="20" /></div>
                             <div><label>Tarama sıklığı (sn)</label><input id="vd_interval" type="number" value="900" min="60" /></div>
                         </div>
-                        <label class="check" style="margin-top:8px"><input type="checkbox" id="vd_respectWindow" /> Gönderim günlerine/saatlerine uy</label>
-                        <label class="check"><input type="checkbox" id="vd_typing" /> "Yazıyor..." göster</label>
                     </details>
 
                     <div class="actionbar">
@@ -449,7 +449,7 @@
                             <div><label>Bundan eski gecikmeyi atla (gün)</label><input id="ss_odMaxAge" type="number" min="1" value="180" /></div>
                             <div><label>En az geciken tutar (TL)</label><input id="ss_odMin" type="number" min="0" value="0" /></div>
                         </div>
-                        <div class="hint">Çok eski gecikmeler genelde hukuki takipte ya da bayat kayıttır; bu müşteriler hatırlatılmaz.</div>
+                        <div class="hint">Çok eski gecikmeler hatırlatılmaz.</div>
                     </details>
                     <div class="acc-foot">
                         <button class="btn ghost sm" id="ss_odPreview" type="button">Kime gidecek?</button>
@@ -459,15 +459,15 @@
             </div>
 
             <details class="acc" style="margin-top:12px">
-                <summary><span class="acc-t">Diğer ayarlar</span><span class="acc-s">izin · tüm numaralar · WhatsApp kontrolü · test numarası</span></summary>
+                <summary><span class="acc-t">Diğer ayarlar</span><span class="acc-s">izin · telefonlar · test numarası</span></summary>
                 <div class="acc-body">
-                    <label class="check"><input type="checkbox" id="ss_onlySms" /> Yalnız "SMS Gönder" izni olanlara</label>
-                    <label class="check"><input type="checkbox" id="ss_allPhones" /> Karttaki tüm numaralara gönder</label>
+                    <label class="check"><input type="checkbox" id="ss_onlySms" /> Yalnız mesaj izni olanlara</label>
+                    <label class="check"><input type="checkbox" id="ss_allPhones" /> Cari kartındaki tüm telefonlara gönder</label>
                     <label class="check"><input type="checkbox" id="ss_verify" checked /> Numara WhatsApp'ta mı kontrol et</label>
                     <div class="field" style="max-width:260px; margin-top:8px">
                         <label>Test numarası</label>
                         <input id="ss_testPhone" placeholder="0532 123 45 67" />
-                        <div class="hint">"Test gönder" gerçek bir müşterinin verisiyle bu numaraya yollar.</div>
+                        <div class="hint">Test, gerçek bir müşterinin verisiyle bu numaraya gider.</div>
                     </div>
                 </div>
             </details>
@@ -564,7 +564,7 @@
                         <label class="check" style="margin-top:10px"><input type="checkbox" id="p_typing" checked /> "Yazıyor..." göster</label>
                         <label class="check"><input type="checkbox" id="p_verify" checked /> Numara WhatsApp'ta mı kontrol et</label>
                         <label class="check"><input type="checkbox" id="p_shuffle" /> Sırayı karıştır</label>
-                        <label class="check"><input type="checkbox" id="bulkAllPhones" /> Karttaki tüm numaralara gönder</label>
+                        <label class="check"><input type="checkbox" id="bulkAllPhones" /> Cari kartındaki tüm telefonlara gönder</label>
                     </details>
 
                     <div class="est" id="estimate"></div>
@@ -637,14 +637,15 @@
                     </div>
                     <div class="row">
                         <div class="field"><label>Ekibe haber verilecek numara</label><input id="ab_notifyPhone" placeholder="0532…, 0533…" /></div>
-                        <div class="field" style="flex:.45"><label>Haber aralığı (dk)</label><input id="ab_notifyGapMin" type="number" min="0" placeholder="5" /></div>
                     </div>
-                    <div class="row">
-                        <div class="field" style="flex:.5"><label>Aynı kişiye tekrar cevap (saat)</label><input id="ab_ackCooldownHours" type="number" min="0" placeholder="6" /></div>
-                        <div class="field" style="display:flex; align-items:flex-end">
-                            <label class="check" style="margin:0"><input type="checkbox" id="ab_ackUnknown" /> Kayıtsız numaralara da cevap ver</label>
+                    <details class="adv">
+                        <summary>Gelişmiş</summary>
+                        <div class="row">
+                            <div class="field"><label>Ekibe haber arası (dk)</label><input id="ab_notifyGapMin" type="number" min="0" placeholder="5" /></div>
+                            <div class="field"><label>Aynı kişiye tekrar cevap (saat)</label><input id="ab_ackCooldownHours" type="number" min="0" placeholder="6" /></div>
                         </div>
-                    </div>
+                        <label class="check"><input type="checkbox" id="ab_ackUnknown" /> Kayıtsız numaralara da cevap ver</label>
+                    </details>
                 </div>
 
                 <label class="check" style="margin:0 0 12px"><input type="checkbox" id="ab_chatMode" /> <b>Sohbet modu</b> — her mesaja cevap ver (kapalıyken yalnız bakiye/ödeme)</label>
@@ -659,7 +660,6 @@
                             <option value="gemini">Google (Gemini) — kendi anahtarım</option>
                         </select>
                     </div>
-                    <div class="field"><label>Model</label><input id="ab_model" placeholder="claude-haiku-4-5" /></div>
                 </div>
 
                 <div id="ab_keyBox">
@@ -688,31 +688,32 @@
 
                 <details class="adv">
                     <summary>Gelişmiş</summary>
+                    <div class="field" style="margin-top:10px"><label>Model</label><input id="ab_model" placeholder="claude-haiku-4-5" /></div>
                     <div class="row" style="margin-top:10px">
                         <div class="field"><label>Çalışma başlangıç (saat)</label><input id="ab_startHour" type="number" min="0" max="23" /></div>
                         <div class="field"><label>Çalışma bitiş (saat)</label><input id="ab_endHour" type="number" min="0" max="23" /></div>
                     </div>
                     <div class="row">
-                        <div class="field"><label>Günlük cevap tavanı</label><input id="ab_dailyCap" type="number" min="0" /></div>
-                        <div class="field"><label>Aynı numara en az aralık (sn)</label><input id="ab_minGap" type="number" min="0" /></div>
+                        <div class="field"><label>Günde en çok cevap</label><input id="ab_dailyCap" type="number" min="0" /></div>
+                        <div class="field"><label>Aynı kişiye iki cevap arası (sn)</label><input id="ab_minGap" type="number" min="0" /></div>
                     </div>
-                    <label class="check"><input type="checkbox" id="ab_onlySms" /> Yalnız "SMS Gönder" izinli carilere cevap ver</label>
+                    <label class="check"><input type="checkbox" id="ab_onlySms" /> Yalnız mesaj izni olanlara cevap ver</label>
                     <label class="check" style="margin-top:6px"><input type="checkbox" id="ab_movements" /> Borç sebebi için son işlemleri kullan</label>
                     <div class="row" style="margin-top:10px">
-                        <div class="field"><label>Sohbet hafızası (tur)</label><input id="ab_history" type="number" min="0" max="30" /></div>
-                        <div class="field"><label>Cevap uzunluk tavanı (token)</label><input id="ab_maxTokens" type="number" min="100" max="1500" /></div>
+                        <div class="field"><label>Kaç mesaj hatırlasın</label><input id="ab_history" type="number" min="0" max="30" /></div>
+                        <div class="field"><label>Cevap uzunluğu</label><input id="ab_maxTokens" type="number" min="100" max="1500" /></div>
                     </div>
                     <div class="field" style="margin-top:10px">
-                        <label>Özel uç (OpenAI uyumlu)</label>
+                        <label>Özel sunucu adresi</label>
                         <input id="ab_baseUrl" placeholder="https://openrouter.ai/api/v1" />
                     </div>
                     <div class="row" style="margin-top:10px">
-                        <div class="field"><label>Kontör sunucusu</label><input id="ab_kontorUrl" placeholder="https://vega-kontor.workers.dev" /></div>
-                        <div class="field"><label>Düşük kontör uyarısı</label><input id="ab_kontorWarn" type="number" min="0" /></div>
+                        <div class="field"><label>Kontör sunucusu adresi</label><input id="ab_kontorUrl" placeholder="https://vega-kontor.workers.dev" /></div>
+                        <div class="field"><label>Kontör azalınca uyar (altı)</label><input id="ab_kontorWarn" type="number" min="0" /></div>
                     </div>
                     <div class="row" style="margin-top:10px">
-                        <div class="field"><label>Tartışma kapanış eşiği (cevap)</label><input id="ab_maxThread" type="number" min="0" /></div>
-                        <div class="field"><label>Kapanış sonrası sessizlik (saat)</label><input id="ab_closeCooldown" type="number" min="0" /></div>
+                        <div class="field"><label>Tartışmayı kaç cevapta kapat</label><input id="ab_maxThread" type="number" min="0" /></div>
+                        <div class="field"><label>Kapattıktan sonra sessizlik (saat)</label><input id="ab_closeCooldown" type="number" min="0" /></div>
                     </div>
                     <div class="field"><label>Kapanış mesajı</label><textarea id="ab_closingMsg" rows="2" placeholder="Görüşmemizi burada nazikçe sonlandırıyorum..."></textarea></div>
                 </details>
@@ -749,7 +750,7 @@
         <!-- ─── FİRMA BİLGİLERİ ─── -->
         <div class="wrap" id="viewFirma" style="display:none">
             <div class="card">
-                <p class="sub" style="margin-top:0">Hesap ekstresinin başlığında yalnız firma adı (ve logo) görünür. Vega'dan otomatik gelir, düzeltebilirsiniz.</p>
+                <p class="sub" style="margin-top:0">Ekstre başlığında firma adı ve logo görünür.</p>
 
                 <div class="toolbar"><select id="fi_firma"></select></div>
 
@@ -837,17 +838,20 @@
             <div class="acc-body">
                 <div class="row">
                     <div class="field"><label>Günlük üst sınır</label><input id="abg_dailyCap" type="number" min="0" placeholder="otomatik" /></div>
-                    <div class="field"><label>Uyarı eşiği (mesaj)</label><input id="ab_warnAt" type="number" min="0" placeholder="120 · 0=kapalı" /></div>
                 </div>
                 <label class="check"><input type="checkbox" id="ab_guardEnabled" /> Üst üste cevap vermeyen numaraya otomatik gönderme</label>
-                <div class="row" style="margin-top:6px">
-                    <div class="field"><label>Kaç mesaj cevapsızsa dur</label><input id="ab_noReplyLimit" type="number" min="1" value="6" /></div>
-                    <div class="field" style="display:flex; align-items:flex-end"><div class="hint" id="ab_engInfo" style="margin:0">—</div></div>
-                </div>
-                <div class="row" style="margin-top:6px">
-                    <div class="field"><label>Susturulan numara kaç gün sonra tekrar denensin</label><input id="ab_reinstateDays" type="number" min="0" value="15" placeholder="15 · 0=hiç" /></div>
-                </div>
                 <label class="check"><input type="checkbox" id="ab_askSave" /> İlk mesaja "numaramızı rehberinize kaydedin" ekle</label>
+                <details class="adv">
+                    <summary>Gelişmiş</summary>
+                    <div class="row">
+                        <div class="field"><label>Uyarı eşiği (mesaj)</label><input id="ab_warnAt" type="number" min="0" placeholder="120 · 0=kapalı" /></div>
+                        <div class="field"><label>Kaç mesaj cevapsızsa dur</label><input id="ab_noReplyLimit" type="number" min="1" value="6" /></div>
+                    </div>
+                    <div class="row" style="margin-top:6px">
+                        <div class="field"><label>Cevap vermeyeni kaç gün sonra tekrar dene</label><input id="ab_reinstateDays" type="number" min="0" value="15" placeholder="15 · 0=hiç" /></div>
+                        <div class="field" style="display:flex; align-items:flex-end"><div class="hint" id="ab_engInfo" style="margin:0">—</div></div>
+                    </div>
+                </details>
                 <div class="actionbar">
                     <button class="btn green sm" id="abg_save">Kaydet</button>
                     <button class="btn ghost sm" id="ab_engReset">Durdurulanları sıfırla</button>
@@ -860,29 +864,40 @@
             <summary><span class="acc-t">e-Fatura PDF gönderimi</span><span class="acc-s" id="ef_sum">kapalı</span></summary>
             <div class="acc-body">
                 <label class="check"><input type="checkbox" id="ef_enabled" /> Fatura kesilince PDF'i müşteriye WhatsApp'tan gönder</label>
-                <label class="check"><input type="checkbox" id="ef_test" /> Test modu — PDF'ler cariye değil test numarasına gitsin</label>
-                <div class="row" id="ef_testFields" style="display:none">
-                    <div class="field"><label>Test numarası</label><input id="ef_testPhone" placeholder="5350786101" /></div>
-                    <div class="field"><label>Süre</label>
-                        <select id="ef_testMinutes">
-                            <option value="60">1 saat</option>
-                            <option value="240">4 saat</option>
-                            <option value="1440">1 gün</option>
-                            <option value="0">süresiz (elle kapatılana kadar)</option>
-                        </select>
-                    </div>
+                <div class="ef-steps">
+                    <div class="ef-step" id="ef_rConsole"><span class="ef-mark"></span><span class="ef-name">Vega e-Fatura programı</span><span class="ef-val"></span></div>
+                    <div class="ef-step" id="ef_rInvoice"><span class="ef-mark"></span><span class="ef-name">e-Fatura dizaynı</span><span class="ef-val"></span><button class="btn green sm" id="ef_pickInvoice">Dizayn seç</button></div>
+                    <div class="ef-step" id="ef_rEarchive"><span class="ef-mark"></span><span class="ef-name">e-Arşiv dizaynı</span><span class="ef-val"></span><button class="btn green sm" id="ef_pickEarchive">Dizayn seç</button></div>
+                    <div class="ef-step" id="ef_rTask"><span class="ef-mark"></span><span class="ef-name">Kurulum</span><span class="ef-val"></span><button class="btn green sm" id="ef_setup">Kurulumu tamamla</button></div>
                 </div>
+                <input type="file" id="ef_file" accept=".xslt,.xsl" class="hidden" />
+                <div class="err" id="ef_warn"></div>
                 <div class="hint" id="ef_info" style="white-space:pre-line"></div>
+                <details class="adv" id="ef_adv">
+                    <summary>Gelişmiş</summary>
+                    <label class="check"><input type="checkbox" id="ef_test" /> Test modu — PDF'ler cariye değil test numarasına gitsin</label>
+                    <div class="row" id="ef_testFields" style="display:none">
+                        <div class="field"><label>Test numarası</label><input id="ef_testPhone" placeholder="5350786101" /></div>
+                        <div class="field"><label>Süre</label>
+                            <select id="ef_testMinutes">
+                                <option value="60">1 saat</option>
+                                <option value="240">4 saat</option>
+                                <option value="1440">1 gün</option>
+                                <option value="0">süresiz (elle kapatılana kadar)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="actionbar"><button class="btn ghost sm" id="ef_open">Klasörü aç</button></div>
+                </details>
                 <div class="actionbar">
                     <button class="btn green sm" id="ef_save">Kaydet</button>
-                    <button class="btn ghost sm" id="ef_open">Dizayn ve log klasörünü aç</button>
                 </div>
                 <div class="hint" id="ef_result" style="display:none"></div>
             </div>
         </details>
 
         <details class="acc">
-            <summary><span class="acc-t">WhatsApp bağlantı modu</span><span class="acc-s">yerel (varsayılan) · ikinci PC · Meta resmî</span></summary>
+            <summary><span class="acc-t">WhatsApp bağlantı modu</span><span class="acc-s">bu bilgisayar</span></summary>
             <div class="acc-body">
                 <div class="field">
                     <label>Mod</label>
@@ -900,17 +915,17 @@
                             <option value="v7">Yeni motor — deneme</option>
                         </select>
                     </div>
-                    <div class="hint">Yalnız karşı tarafta mesajlar "Mesaj bekleniyor" diye kalıyorsa açın. Değişince QR istemeden yeniden bağlanır.</div>
+                    <div class="hint">Yalnız mesajlar "Mesaj bekleniyor" diye kalıyorsa deneyin.</div>
                 </div>
                 <div class="field" id="set_relayTokenWrap"><label>Ortak parola (iki bilgisayar kullanılıyorsa, ikisinde aynı)</label><input id="set_relayToken" type="password" placeholder="(değişmeyecekse boş bırak)" /></div>
                 <div id="set_relayFields" style="display:none">
                     <div class="field"><label>Ana bilgisayarın IP adresi</label><input id="set_relayTarget" placeholder="192.168.0.99" /></div>
-                    <div class="hint">Ana bilgisayarda Başlat → cmd → <b>ipconfig</b> ile bulunur. Bağlanmıyorsa güvenlik duvarında 3100 portu açılmalı.</div>
+                    <div class="hint">Bağlanmıyorsa ana bilgisayarda 3100 portu açık olmalı.</div>
                 </div>
 
                 <div id="set_cloudFields" style="display:none">
                     <div class="notice">
-                        Resmî kanalda <b>hesap kapanma riski yoktur</b>. Mesaj başına ücret vardır; müşteri son 24 saatte yazmadıysa Meta onaylı mesaj taslağı kullanılır.
+                        Resmî kanalda <b>hesap kapanma riski yoktur</b>; mesaj başına ücret vardır.
                     </div>
                     <div class="field">
                         <label>Bağlantı</label>
@@ -931,7 +946,7 @@
                     <div id="set_cloudTplTools">
                         <div class="sep"></div>
                         <div class="acc-t" style="margin-bottom:4px">Mesaj taslakları</div>
-                        <div class="hint" style="margin-top:0">Belge, hatırlatma, vade, sipariş ve ekstre mesajlarınızın Meta onayı. Onay takibini <b>Expert Bilişim</b> yapar.</div>
+                        <div class="hint" style="margin-top:0">Mesajlarınızın Meta onayı; takibini Expert Bilişim yapar.</div>
                         <div class="actionbar">
                             <button class="btn green sm" id="set_tplStandard">Taslakları onaya gönder</button>
                             <button class="btn ghost sm" id="set_tplRefresh">Durumu yenile</button>
@@ -966,10 +981,10 @@
                             <div class="field"><label>Telefon numarası kimliği</label><input id="set_cloudPhoneId" placeholder="boş = lisansa bağlı numara" /></div>
                             <div class="field" id="set_cloudApiVerWrap" style="flex:.55"><label>API sürümü</label><input id="set_cloudApiVersion" placeholder="v21.0" /></div>
                         </div>
-                        <div class="hint" id="set_cloudViaHint">Sunucu yolunda bu bilgisayarda Meta anahtarı tutulmaz.</div>
+                        <div class="hint" id="set_cloudViaHint"></div>
                         <div id="set_cloudDirect">
                             <div class="field"><label>Erişim anahtarı</label><input id="set_cloudToken" type="password" placeholder="(değişmeyecekse boş bırak)" /></div>
-                            <div class="hint">Kalıcı (System User) anahtar kullanın.</div>
+                            
                         </div>
                         <div class="row" style="margin-top:8px">
                             <div class="field"><label>Taslak adı</label><input id="set_cloudTplName" placeholder="hesap_bakiye_bildirimi" /></div>
@@ -1046,7 +1061,7 @@
             <p class="muted">Durum yükleniyor...</p>
         </div>
         <div class="hint" id="waPoolHint" style="margin-top:10px; display:none">
-            Her numaranın kendi günlük sınırı vardır. Bir müşteriye hep aynı numaradan yazılır.
+            Her numaranın kendi günlük sınırı vardır.
         </div>
         <div class="actions">
             <button class="btn ghost" id="waAdd">+ Numara Ekle</button>
