@@ -256,6 +256,20 @@ function history(n = 7) {
     return out;
 }
 
+// Belirli kanalların gün bazlı gönderim toplamı { 'YYYY-MM-DD': n } (son n gün). Yoğun trafik
+// modunun otomatik açılışı, güncellemeyle gelen kurulumda geçmiş yükü buradan tohumlar.
+function channelDays(n, channels) {
+    const out = {};
+    for (let i = 0; i < n; i++) {
+        const day = dayKey(new Date(Date.now() - i * 86_400_000));
+        const d = state.days[day];
+        if (!d || !d.ch) continue;
+        const sum = channels.reduce((s, c) => s + ((d.ch[c] && d.ch[c].sent) || 0), 0);
+        if (sum) out[day] = sum;
+    }
+    return out;
+}
+
 // Kendi telefonuna gönderilecek günlük özet metni.
 function summaryText() {
     const t = today();
@@ -383,6 +397,6 @@ function engageSummary() {
 }
 
 module.exports = {
-    configure, recordSent, recordFail, onAck, onIncoming, today, history, summaryText,
+    configure, recordSent, recordFail, onAck, onIncoming, today, history, channelDays, summaryText,
     guardConfig, setGuard, isSuspended, shouldAskSave, resetEngage, engageSummary, reinstateExpired,
 };

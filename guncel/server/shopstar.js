@@ -56,6 +56,8 @@ const gateSend = () => (deps.gate ? deps.gate(CHANNEL) : antiban.gate(deps.waSta
 // Yoğun trafik modu (Belge Mesajları > Diğer ayarlar): ShopStar bildirimleri de watcher'daki ORTAK
 // gönderim hakkıyla gider (belge mesajı + e-Fatura PDF + ShopStar tek saat). deps.slow verilmezse
 // ya da mod kapalıysa eski davranış. Elle gönderimler (manual) kullanıcı kararıdır, hakka takılmaz.
+// Yoğun trafik modunun otomatik açılışı için: bu bildirim gitmek istiyor (tekil anahtar, günde bir kez sayılır).
+const noteDemand = (key) => { try { if (deps && deps.slow && typeof deps.slow.demand === 'function') deps.slow.demand(key); } catch { /* sayaç kritik değil */ } };
 const slowActive = () => { try { return !!(deps && deps.slow && deps.slow.active()); } catch { return false; } };
 
 let CONFIG_PATH = null;
@@ -438,6 +440,7 @@ async function scanPayments(pool, T) {
         if (state.paySent[payKey(item)]) continue;
         if (state.payQueue.some(q => payKey(q) === payKey(item))) continue;
         state.payQueue.push(item);
+        noteDemand('ss:pay:' + payKey(item));
         added++;
     }
     state.wm[P] = rows[rows.length - 1].IND;
@@ -665,6 +668,7 @@ async function runOverdue({ manual = false } = {}) {
         const contact = contacts.get(c.ind) || { missing: true };
         const skip = overdueSkip(c, contact, { manual });
         if (skip) { skipped++; continue; }
+        if (!manual) noteDemand('ss:od:' + custKey(c.ind));
 
         // Yoğun trafik: ortak hakkı al. Hak yoksa tur durur; müşteri başı defter sayesinde
         // hak açılınca kaldığı yerden sürer, gün sonunda kalanlar ertesi gün için bekler.

@@ -181,12 +181,23 @@ async function loadFirmalar() {
 const CTX_SELECTS = ['wc_firma', 'wc_donem', 'rm_firma', 'rm_donem', 'ss_firma', 'ss_donem', 'ex_firma', 'ex_donem', 'ab_firma', 'ab_donem', 'firmaSel'];
 const currentProfile = () => state.profiles.find((p) => p.id === profileId) || state.profiles[0] || null;
 
+// "Firmalar" menü öğesi yalnız birden fazla firma (profil) tanımlıysa görünür; tek firmada
+// Ayarlar > "Birden fazla firma" > "Firma ekle" aynı ekranı açar. Ayarlar satırının özeti de burada güncellenir.
+function updateProfilesTab() {
+    const n = (state.profiles || []).length;
+    const tab = $('tabProfiles');
+    if (tab) tab.classList.toggle('hidden', n < 2);
+    const sum = $('set_pfSum');
+    if (sum) sum.textContent = n > 1 ? (n + ' firma tanımlı') : 'her firma kendi WhatsApp hattından';
+}
+
 async function loadProfiles() {
     let r;
     try { r = await api('/profiles'); } catch { return; }
     if (!r || !r.success) return;
     state.profiles = r.profiles || [];
     state.explicit = !!r.explicit;
+    updateProfilesTab();
     if (!state.explicit) {
         profileId = null;                       // tek firma: başlık yok, sunucu varsayılanı kullanır
         $('profileSel').classList.add('hidden');
@@ -241,6 +252,7 @@ async function initProfilesView() {
     if (!r || !r.success) { $('pf_note').textContent = (r && r.message) || 'Firmalar alınamadı.'; return; }
     pfData = r;
     state.profiles = r.profiles; state.explicit = r.explicit;
+    updateProfilesTab();
     renderProfiles();
 }
 
@@ -1077,8 +1089,20 @@ async function openSettings() {
     } catch { /* yok say */ }
     await loadEfatura();
     await loadSettingsFirmalar();
+    // Firma bilgileri (ekstre başlığı/logo) artık burada: açılırken yüklenir.
+    try { await initFirmaView(); } catch (e) { console.error('firma bilgileri yüklenemedi:', e); }
+    // AI Oto-Yanıt satırı: açık/kapalı durumu özette.
+    try {
+        const ai = await api('/aibot');
+        const sum = $('set_aiSum');
+        if (sum && ai && ai.success) sum.textContent = (ai.config && ai.config.enabled) ? 'Açık' : 'Kapalı';
+    } catch { /* yok say */ }
+    updateProfilesTab();
     $('settingsModal').classList.remove('hidden');
 }
+// Ayarlar'dan tam sayfa ekranlara geçiş: önce Ayarlar kapanır.
+$('set_aiOpen').onclick = () => { $('settingsModal').classList.add('hidden'); showView('viewAiBot', 'AI Oto-Yanıt'); };
+$('set_pfOpen').onclick = () => { $('settingsModal').classList.add('hidden'); showView('viewProfiles', 'Firmalar'); };
 
 // e-Fatura PDF: yalnız entegrasyon kuruluysa görünür; varsayılan kapalı.
 // Ekran dört durum satırından oluşur (program / e-Fatura dizaynı / e-Arşiv dizaynı / kurulum);
@@ -1706,65 +1730,30 @@ function addLogRaw(text, cls) {
 // ═══════════════════════════════════════════════════════════════════════════
 //  Sekmeler + Belge Tipi Mesajları (watcher, çok kurallı)
 // ═══════════════════════════════════════════════════════════════════════════
-// ─── Erişim kilidi (AI Oto-Yanıt + Hesap Extresi) ───────────────────────────────
-// Bu iki bölüm giriş şifresiyle sınırlıdır; Firma Bilgileri açıktır. Sekmeye tıklayınca
-// şifre sorulur; doğru şifre cihazda (localStorage) hatırlanır ve TEK giriş HER İKİ
-// bölümü açar. Şifre düz değil, SHA-256 hash'i gömülü. (Yerel araç — istemci koruması.)
-const ACCESS_PW_HASH = '66202fae8c01b9b5014aefe8175ff064e25c0209ab4d58ef174c4bf070e3663f';
-// Eski 'vega.extreUnlock' anahtarı da kabul edilir (geriye dönük — yeniden şifre sorMA).
-function accessUnlocked() {
-    try { return localStorage.getItem('vega.accessUnlock') === '1' || localStorage.getItem('vega.extreUnlock') === '1'; }
-    catch { return false; }
-}
-async function sha256hex(s) {
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-    return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
-}
-// NOT: Electron window.prompt() DESTEKLEMEZ (null döner) → özel modal kullanılır.
-function ensureAccessUnlocked() {
-    if (accessUnlocked()) return Promise.resolve(true);
-    return new Promise((resolve) => {
-        const modal = $('extreLockModal'), inp = $('exLockPw'), err = $('exLockErr');
-        const okB = $('exLockOk'), cancelB = $('exLockCancel');
-        err.textContent = ''; inp.value = '';
-        modal.classList.remove('hidden');
-        setTimeout(() => inp.focus(), 50);
-        const cleanup = () => {
-            okB.removeEventListener('click', onOk);
-            cancelB.removeEventListener('click', onCancel);
-            inp.removeEventListener('keydown', onKey);
-        };
-        const finish = (v) => { modal.classList.add('hidden'); cleanup(); resolve(v); };
-        const onOk = async () => {
-            try { if ((await sha256hex(inp.value)) === ACCESS_PW_HASH) { try { localStorage.setItem('vega.accessUnlock', '1'); } catch { /* yok say */ } return finish(true); } }
-            catch { /* crypto.subtle yoksa */ }
-            err.textContent = 'Şifre hatalı.'; inp.select();
-        };
-        const onCancel = () => finish(false);
-        const onKey = (e) => { if (e.key === 'Enter') onOk(); else if (e.key === 'Escape') onCancel(); };
-        okB.addEventListener('click', onOk);
-        cancelB.addEventListener('click', onCancel);
-        inp.addEventListener('keydown', onKey);
-    });
+// ─── Ekran geçişi ───────────────────────────────────────────────────────────
+// Menü öğesi (data-view) ↔ ekran eşlemesi tek yerde. Menüde olmayan ekranlar da (AI Oto-Yanıt,
+// Firma Bilgileri Ayarlar'dan; Firmalar tek firmada Ayarlar'dan) aynı showView ile açılır.
+const VIEW_IDS = ['viewBulk', 'viewWatcher', 'viewNotif', 'viewReminders', 'viewShopstar', 'viewExtre', 'viewAiBot', 'viewProfiles'];
+const VIEW_TITLES = { viewAiBot: 'AI Oto-Yanıt', viewProfiles: 'Firmalar' };
+
+function showView(v, title) {
+    if (!VIEW_IDS.includes(v)) v = 'viewWatcher';   // bilinmeyen / kaldırılmış ekran → boş sayfa yerine açılış ekranı
+    document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x.dataset.view === v));
+    VIEW_IDS.forEach(id => { const el = $(id); if (el) el.style.display = (id === v) ? '' : 'none'; });
+    const tab = document.querySelector('.tab[data-view="' + v + '"]');
+    const at = $('appbarTitle');
+    if (at) at.textContent = title || (tab && (tab.dataset.title || tab.textContent.trim())) || VIEW_TITLES[v] || '';
+    if (v === 'viewWatcher') initWatcherView();
+    if (v === 'viewNotif') initNotifView();
+    if (v === 'viewReminders' && typeof initRemindersView === 'function') initRemindersView();
+    if (v === 'viewShopstar' && typeof initShopstarView === 'function') initShopstarView();
+    if (v === 'viewExtre' && typeof initExtreView === 'function') initExtreView();
+    if (v === 'viewAiBot' && typeof initAiBotView === 'function') initAiBotView();
+    if (v === 'viewProfiles') initProfilesView();
 }
 
 document.querySelectorAll('.tab').forEach(t => {
-    t.onclick = async () => {
-        // AI Oto-Yanıt + Hesap Extresi kilitli: giriş şifresi girilmeden sekme değişmesin.
-        if ((t.dataset.view === 'viewExtre' || t.dataset.view === 'viewAiBot') && !(await ensureAccessUnlocked())) return;
-        document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
-        t.classList.add('active');
-        const v = t.dataset.view;
-        ['viewBulk', 'viewWatcher', 'viewReminders', 'viewShopstar', 'viewExtre', 'viewAiBot', 'viewFirma', 'viewProfiles'].forEach(id => { const el = $(id); if (el) el.style.display = (id === v) ? '' : 'none'; });
-        const at = $('appbarTitle'); if (at) at.textContent = t.dataset.title || t.textContent.trim();
-        if (v === 'viewWatcher') initWatcherView();
-        if (v === 'viewReminders' && typeof initRemindersView === 'function') initRemindersView();
-        if (v === 'viewShopstar' && typeof initShopstarView === 'function') initShopstarView();
-        if (v === 'viewExtre' && typeof initExtreView === 'function') initExtreView();
-        if (v === 'viewAiBot' && typeof initAiBotView === 'function') initAiBotView();
-        if (v === 'viewFirma' && typeof initFirmaView === 'function') initFirmaView();
-        if (v === 'viewProfiles') initProfilesView();
-    };
+    t.onclick = () => showView(t.dataset.view, t.dataset.title);
 });
 
 // Belge tipi şablonunda kullanılabilir değişkenler (kart başına chip).
@@ -1834,13 +1823,34 @@ async function initWatcherView() {
         wcLoaded = true;
     }
     await loadWatcherConfig();
-    await loadSiparisConfig();
-    await loadVadeConfig();
     if (wcLogTimer) clearInterval(wcLogTimer);
     refreshWatcherLog();
+    wcLogTimer = setInterval(refreshWatcherLog, 5000);
+}
+
+// ─── Bildirimler ekranı (sipariş + vade; cariye değil, kendi numaralarına) ──────
+// Yükleme/durum yenileme eskiden Belge Mesajları ile birlikteydi; artık kendi ekranı ve kendi
+// 5 sn'lik log zamanlayıcısı var (yalnız ekran açıkken tazeler). Sunucudaki izleyiciler
+// (sipariş/vade zamanlayıcıları) bundan bağımsız arka planda çalışmaya devam eder.
+let ntLogTimer = null;
+function ntShowCtx() {
+    const el = $('nt_ctx'); if (!el) return;
+    const f = $('wc_firma'), d = $('wc_donem');
+    const ft = f && f.selectedOptions && f.selectedOptions[0] ? f.selectedOptions[0].textContent : '';
+    const dt = d && d.selectedOptions && d.selectedOptions[0] && d.value ? d.selectedOptions[0].textContent : '';
+    el.textContent = ft ? ('Firma: ' + ft + (dt ? ' · Dönem: ' + dt : '')) : '';
+}
+async function initNotifView() {
+    await loadSiparisConfig();
+    await loadVadeConfig();
+    ntShowCtx();
     refreshSiparisLog();
     refreshVadeLog();
-    wcLogTimer = setInterval(() => { refreshWatcherLog(); refreshSiparisLog(); refreshVadeLog(); }, 5000);
+    if (ntLogTimer) clearInterval(ntLogTimer);
+    ntLogTimer = setInterval(() => {
+        const v = $('viewNotif');
+        if (v && v.style.display !== 'none') { refreshSiparisLog(); refreshVadeLog(); }
+    }, 5000);
 }
 
 async function loadWatcherDonemler(selectDonem) {
@@ -1885,7 +1895,7 @@ async function loadWatcherConfig() {
     $('wc_slowMax').value = s.slowMaxMin ?? 15;
     $('wc_slowStart').value = s.slowStart || '08:00';
     $('wc_slowEnd').value = s.slowEnd || '20:00';
-    $('wc_adv').open = s.slowMode === true; $('wc_advState').textContent = s.slowMode === true ? '· yoğun trafik modu açık' : '';
+    $('wc_adv').open = s.slowMode === true; $('wc_advState').textContent = s.slowMode === true ? (s.slowAuto ? '· yoğun trafik modu açık (otomatik)' : '· yoğun trafik modu açık') : '';
     mountTemplateEditor($('wc_editTemplate'), ['{firma}', '{evrak}', '{eskiTutar}', '{yeniTutar}', '{tarih}', '{bakiye}', '{durum}']);
     renderWatcherRules(s.rules || []);
     renderWatcherState(s);
@@ -2288,7 +2298,7 @@ function collectSiparisConfig() {
 $('sp_save').onclick = async () => {
     $('sp_err').textContent = '';
     const cfg = collectSiparisConfig();
-    if (!cfg.firmaNo || !cfg.donemNo) { $('sp_err').textContent = 'Yukarıdan firma ve dönem seçin.'; return; }
+    if (!cfg.firmaNo || !cfg.donemNo) { $('sp_err').textContent = 'Önce Belge Mesajları ekranında firma ve dönem seçin.'; return; }
     if (!cfg.phone) { $('sp_err').textContent = 'En az bir bildirim numarası girin.'; return; }
     if (!cfg.template.trim()) { $('sp_err').textContent = 'Sipariş mesajı boş olamaz.'; return; }
     $('sp_save').disabled = true;
@@ -2523,7 +2533,7 @@ function vadeVisaNote(v) {
 $('vd_preview').onclick = async () => {
     $('vd_err').textContent = '';
     const cfg = collectVadeConfig();
-    if (!cfg.firmaNo || !cfg.donemNo) { $('vd_err').textContent = 'Yukarıdan firma ve dönem seçin.'; return; }
+    if (!cfg.firmaNo || !cfg.donemNo) { $('vd_err').textContent = 'Önce Belge Mesajları ekranında firma ve dönem seçin.'; return; }
     $('vd_preview').disabled = true;
     const box = $('vd_upcoming');
     box.style.display = '';
@@ -3277,21 +3287,18 @@ function applyTheme(t) {
     };
 })();
 
-// ─── Üst başlık: aktif sekme adını yansıt (mevcut .tab onclick'i EZME — ek dinleyici) ───
-document.querySelectorAll('.tab').forEach(t => {
-    t.addEventListener('click', () => {
-        if (t.dataset.view === 'viewExtre' || t.dataset.view === 'viewAiBot') return; // kilit sonrası ana handler ayarlar
-        const el = $('appbarTitle');
-        if (el) el.textContent = t.dataset.title || t.textContent.trim();
-    });
-});
-
 // ═══════════════════════════════════════════════════════════════════════════
 //  Hesap Extresi (manuel, tek tek PDF gönderim)
 // ═══════════════════════════════════════════════════════════════════════════
 let exLoaded = false;
 let exRows = [];
 let exPv = null; // önizlemedeki cari (satır objesi)
+let exSeq = 0;            // son liste isteğinin sıra numarası (eski yanıt yenisini ezmesin)
+let exAbort = null;       // süren liste isteği (yenisi başlayınca iptal edilir)
+let exKeyDone = '';       // en son BAŞARIYLA yüklenen filtre (firma|dönem|arama)
+let exCtxApplied = '';    // ekrana en son uygulanan uygulama bağlamı (firma|dönem)
+let exSearchTimer = null; // arama kutusu gecikmesi
+const exKey = () => $('ex_firma').value + '|' + $('ex_donem').value + '|' + $('ex_search').value.trim();
 
 const exFmt = (n) => (Number(n) || 0).toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const exDate = (d) => { if (!d) return ''; const x = new Date(d); return isNaN(x.getTime()) ? String(d) : x.toLocaleDateString('tr-TR'); };
@@ -3306,18 +3313,30 @@ async function initExtreView() {
             o.value = f.FIRMANO; o.textContent = `${f.FIRMANO} — ${f.FIRMAADI}`;
             sel.appendChild(o);
         });
-        sel.onchange = () => loadExtreDonemler();
-        $('ex_load').onclick = loadExtreList;
+        // "Listele" düğmesi yok: filtre değişince liste kendiliğinden yenilenir.
+        sel.onchange = async () => { await loadExtreDonemler(); loadExtreList(); };
+        $('ex_donem').onchange = () => loadExtreList();
+        $('ex_search').oninput = () => { clearTimeout(exSearchTimer); exSearchTimer = setTimeout(loadExtreList, 400); };
         $('ex_search').onkeydown = (e) => { if (e.key === 'Enter') loadExtreList(); };
+        $('ex_refresh').onclick = () => loadExtreList();
         $('exPvClose').onclick = () => $('exPreviewModal').classList.add('hidden');
         $('exPvSend').onclick = sendExtreFromPreview;
         exLoaded = true;
     }
+    // Uygulama bağlamı (Ayarlar'daki firma/dönem) değişmediyse kullanıcının ekrandaki seçimine dokunma.
     const ctx = localContext();
-    if (state.firmaNo) $('ex_firma').value = state.firmaNo;
-    else if (ctx.firmaNo) $('ex_firma').value = ctx.firmaNo;
-    await loadExtreDonemler(state.donemNo || ctx.donemNo);
+    const wantFirma = state.firmaNo || ctx.firmaNo || '';
+    const wantDonem = state.donemNo || ctx.donemNo || '';
+    const ctxKey = wantFirma + '|' + wantDonem;
+    if (ctxKey !== exCtxApplied || !$('ex_donem').value) {
+        exCtxApplied = ctxKey;
+        if (wantFirma) $('ex_firma').value = wantFirma;
+        await loadExtreDonemler(wantDonem);
+    }
     exStatus();
+    // Büyük veritabanında liste saniyeler sürebilir: filtre aynıysa ve liste doluysa tekrar yükleme.
+    // (Beklenmez: ekran hemen açılır, liste arkadan dolar.)
+    if (!exRows.length || exKeyDone !== exKey()) loadExtreList();
 }
 
 async function loadExtreDonemler(selectDonem) {
@@ -3334,6 +3353,8 @@ async function loadExtreDonemler(selectDonem) {
             sel.appendChild(o);
         });
         sel.value = selectDonem || r.data[r.data.length - 1].donemNo;
+        // Kayıtlı dönem bu firmada yoksa boş kalmasın: son dönem seçilir.
+        if (!sel.value) sel.value = r.data[r.data.length - 1].donemNo;
     } else {
         sel.innerHTML = '<option value="">dönem yok</option>';
     }
@@ -3345,15 +3366,38 @@ function exStatus(msg) {
 }
 
 async function loadExtreList() {
+    clearTimeout(exSearchTimer);
     const firmaNo = $('ex_firma').value, donemNo = $('ex_donem').value;
-    $('ex_err').textContent = '';
-    if (!firmaNo || !donemNo) { $('ex_err').textContent = 'Firma ve dönem seçin.'; return; }
-    const body = $('ex_body');
-    body.innerHTML = `<tr><td colspan="5" class="muted" style="padding:18px">Yükleniyor...</td></tr>`;
     const search = $('ex_search').value.trim();
-    const r = await api(`/extre/list?firmaNo=${firmaNo}&donemNo=${donemNo}${search ? `&search=${encodeURIComponent(search)}` : ''}`);
-    if (!r.success) { body.innerHTML = ''; $('ex_err').textContent = r.message || 'Listelenemedi.'; return; }
+    const key = exKey();
+    $('ex_err').textContent = '';
+    const body = $('ex_body');
+    if (!firmaNo || !donemNo) {
+        // Süren istek varsa sonucu artık ekrana yazmasın; tablo "Yükleniyor..."da kalmasın.
+        ++exSeq;
+        if (exAbort) { try { exAbort.abort(); } catch { /* yok say */ } exAbort = null; }
+        exRows = []; exKeyDone = '';
+        body.innerHTML = `<tr><td colspan="5" class="muted" style="padding:18px">${donemNo || !firmaNo ? 'Firma ve dönem seçin.' : 'Bu firmanın dönemi yok.'}</td></tr>`;
+        $('ex_info').textContent = '';
+        return;
+    }
+    // Önceki istek hâlâ sürüyorsa bırak; yalnız en son istek ekrana yazar.
+    const seq = ++exSeq;
+    if (exAbort) { try { exAbort.abort(); } catch { /* yok say */ } }
+    const ac = exAbort = (typeof AbortController === 'function') ? new AbortController() : null;
+    body.innerHTML = `<tr><td colspan="5" class="muted" style="padding:18px">Yükleniyor...</td></tr>`;
+    $('ex_info').textContent = '';
+    let r;
+    try {
+        r = await api(`/extre/list?firmaNo=${firmaNo}&donemNo=${donemNo}${search ? `&search=${encodeURIComponent(search)}` : ''}`, ac ? { signal: ac.signal } : undefined);
+    } catch (e) {
+        if (seq !== exSeq) return;           // iptal edildi / yenisi başladı
+        r = { success: false, message: 'Listelenemedi: ' + e.message };
+    }
+    if (seq !== exSeq) return;
+    if (!r.success) { exRows = []; exKeyDone = ''; body.innerHTML = ''; $('ex_err').textContent = r.message || 'Listelenemedi.'; return; }
     exRows = r.data || [];
+    exKeyDone = key;
     renderExtreList();
 }
 

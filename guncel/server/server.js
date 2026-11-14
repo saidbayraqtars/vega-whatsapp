@@ -1397,6 +1397,8 @@ function lockContext(req, patch) {
 
 app.get('/api/watcher', (req, res) => {
     const { watcher } = E(req);
+    // Ayar formu bu yanıtla dolar: yoğun trafik modunun otomatik açılışı kullanıcıya gösterildi sayılır.
+    try { watcher.markSlowAutoSeen(); } catch { /* yok say */ }
     res.json({ success: true, status: watcher.getStatus() });
 });
 
@@ -3742,6 +3744,13 @@ function configureEngineSet(set, profile) {
         isSuspended: isSuspendedFn,
         shouldAskSave: shouldAskSaveFn,
         saveContactText: SAVE_CONTACT_LINE,
+        // Yoğun trafik modunun otomatik açılışı: güncellemeyle gelen kurulumda geçmiş günlük yük
+        // (belge + e-Fatura PDF + ShopStar kanalları). stats.js hat başına değil genel tutulur;
+        // çok firmada hangi firmaya ait olduğu bilinemez → yalnız tek firmalı kurulumda tohumlanır.
+        historicDemand: (n) => {
+            try { return profiles.isMulti() ? {} : stats.channelDays(n, ['belge', 'watcher', 'shopstar']); }
+            catch { return {}; }
+        },
         // Yoğun trafik modunda aralık hesabı bu firmanın TÜM sıralarını görsün: belge kuyruğu +
         // e-Fatura PDF sırası (yalnız entegrasyonun sahibi firmada) + ShopStar tahsilat sırası.
         slowExtraQueued: () => {
@@ -3829,6 +3838,7 @@ function configureEngineSet(set, profile) {
             peek: () => watcher.slowPeek(),
             take: () => watcher.slowTake(),
             deadline: (from) => { try { return watcher.slowDeadline(from); } catch { return null; } },
+            demand: (key) => { try { watcher.noteDemand(key); } catch { /* sayaç kritik değil */ } },
         },
     });
 
@@ -3912,6 +3922,7 @@ integrations.configure({
         active: () => { try { return ownerSet().watcher.slowActive() === true; } catch { return false; } },
         take: () => ownerSet().watcher.slowTake(),
         deadline: (from) => { try { return ownerSet().watcher.slowDeadline(from); } catch { return null; } },
+        demand: (key) => { try { ownerSet().watcher.noteDemand(key); } catch { /* sayaç kritik değil */ } },
     },
     getEnabled: () => { const c = loadConfigFile(); return (c && c.efatura) || null; },
     // "Carideki tüm telefonlara gönder" belge mesajı gibi e-Fatura PDF'ine de uygulanır.

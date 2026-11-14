@@ -159,6 +159,14 @@ const DEFAULT_CONFIG = {
     slowMaxMin: 15,
     slowStart: '08:00',
     slowEnd: '20:00',
+    // Otomatik açma (bkz. "OTOMATİK AÇMA" notu). Arayüzde gösterilmez.
+    //   slowAutoDayThreshold: bugünkü talep bu sayıya ulaşınca; slowAutoTwoDayThreshold: dün+bugün toplamı.
+    //   slowAuto: modu otomatik açtığımızın izi { enabledAt, reason, seen }; slowAutoOptOut: kullanıcı
+    //   modu elle kapattı → bir daha kendiliğinden açılmaz.
+    slowAutoDayThreshold: 80,
+    slowAutoTwoDayThreshold: 120,
+    slowAuto: null,
+    slowAutoOptOut: false,
     // Belge tipi kuralları. loadConfig ilk açılışta PRESET_RULES ile doldurur.
     //   { id, docType, name, enabled, izahatCodes:[], direction:'alacak'|'borc'|'any',
     //     minAmount, excludeFatura, template, media:{path,mime,kind,name}|null }
@@ -290,6 +298,8 @@ function configure(d) {
     loadPending();
     loadLog();
     loadDocs();
+    demandKeySet = null;
+    slowDemandInit();
 }
 
 // ─── Görsel/video (kural başına) ───────────────────────────────────────────────
@@ -659,6 +669,105 @@ function slowTake(now = Date.now()) {
 
 // Diğer kaynaklar (e-Fatura PDF, ShopStar) gün sonu silmesi için aynı kapanış saatini kullanır.
 const slowDeadlineFor = (from) => (slowOn() ? slowDeadline(from) : null);
+
+// ── OTOMATİK AÇMA (2026-11-13) ────────────────────────────────────────────────
+// Yoğun trafik modu bugüne dek ancak ban yedikten SONRA elle açılıyordu. Artık firmanın
+// günlük "gitmek isteyen" otomatik mesaj sayısı (talep) izlenir; eşik aşılınca mod kendisi
+// açılır. Talep = yoğun trafik modunun kapsadığı kaynaklar: belge mesajı (+ düzenleme
+// mesajı), e-Fatura PDF, ShopStar (tahsilat + geciken taksit). Bakiye hatırlatma, vade,
+// sipariş, toplu ve elle gönderim SAYILMAZ (mod onları kapsamıyor). Yalnız gidenler değil,
+// tavan/pencere/WhatsApp kopukluğu yüzünden bekletilenler de sayılır: her mesaj, ilk
+// görüldüğü anda bir kez (kaynağın verdiği tekil anahtarla) sayılır; aynı mesajın yeniden
+// denemesi ikinci kez sayılmaz.
+//   • Eşikler: tek günde slowAutoDayThreshold (80) YA DA dün+bugün slowAutoTwoDayThreshold (120).
+//     Mod gün içinde ortalama 10 dk aralıkla ~72, en çok ~144 mesaj taşır; 80/gün modun kendi
+//     kapasitesini zorlamaya başladığı yer, 120 anti-ban warnAt; ban 150–200/günde görüldü.
+//   • Kullanıcı kararı üstündür: ayar kaydında slowMode true→false ise slowAutoOptOut=true.
+//     İstisna: otomatik açılışı arayüz henüz görmediyse (GET /api/watcher ile okunmadı) gelen
+//     false, eski formun bayat değeridir → yok sayılır (yoksa ilgisiz bir kayıt modu kapatırdı).
+//   • Sayaç watcher-state.json'da (slowDemand), son 8 gün; firma başına kendi modül kopyası.
+const DEMAND_KEEP_DAYS = 8;
+let demandKeySet = null;
+const ymdLocal = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+function demandState() {
+    if (!state.slowDemand || typeof state.slowDemand !== 'object') state.slowDemand = {};
+    const sd = state.slowDemand;
+    if (!sd.days || typeof sd.days !== 'object') sd.days = {};
+    if (!Array.isArray(sd.keys)) sd.keys = [];
+    return sd;
+}
+
+const slowDemandOf = (day) => Number(demandState().days[day]) || 0;
+
+// Gün değişince anahtar kümesi sıfırlanır; eski günler budanır.
+function demandRoll(sd, day) {
+    if (sd.keysDay !== day) {
+        sd.keysDay = day; sd.keys = []; demandKeySet = new Set();
+        for (const k of Object.keys(sd.days).sort().slice(0, -DEMAND_KEEP_DAYS)) delete sd.days[k];
+    } else if (!demandKeySet) demandKeySet = new Set(sd.keys);
+}
+
+// Mod kapalıysa ve eşik aşıldıysa AÇAR. Dönüş: açıldıysa true.
+function slowAutoCheck(now = new Date()) {
+    if (slowOn() || config.slowAutoOptOut === true) return false;
+    const day = ymdLocal(now), prev = ymdLocal(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+    const today = slowDemandOf(day), both = today + slowDemandOf(prev);
+    const dayTh = clampInt(config.slowAutoDayThreshold, 1, 100000, 80);
+    const twoTh = clampInt(config.slowAutoTwoDayThreshold, 1, 100000, 120);
+    let reason = null;
+    if (today >= dayTh) reason = `bugün ${today} mesaj`;
+    else if (both >= twoTh) reason = `son iki günde ${both} mesaj`;
+    if (!reason) return false;
+    config.slowMode = true;
+    config.slowAuto = { enabledAt: now.toISOString(), reason, seen: false };
+    saveConfig();
+    // Mod gün ortasında açılıyor: az önce doğrudan giden mesajın hemen ardından sıradaki
+    // gitmesin, ilk bekleme açılış anından başlasın. Bekleyen/sıradaki hiçbir mesaj silinmez
+    // ya da yeniden gönderilmez; yalnız bundan sonraki akış yavaşlar.
+    try { state.slowNextAt = Math.max(state.slowNextAt || 0, now.getTime() + slowGapMs(now.getTime())); } catch { /* aralık hesaplanamadı */ }
+    saveState();
+    const msg = `Yoğun trafik modu otomatik açıldı: ${reason}. Mesajlar artık sırayla, aralıklı gidecek.`;
+    pushLog({ status: 'info', ruleName: 'Yoğun trafik modu', error: msg });
+    console.log(`[Watcher] ${msg}`);
+    return true;
+}
+
+// Bir "gitmek isteyen" otomatik mesajı say (tekil anahtarla, günde bir kez). Kaynaklar çağırır:
+// watcher (belge), e-Fatura PDF ve ShopStar server.js'teki slow.demand köprüsüyle.
+function noteDemand(key, now = new Date()) {
+    try {
+        if (key == null) return;
+        const k = String(key);
+        const sd = demandState(), day = ymdLocal(now);
+        demandRoll(sd, day);
+        if (demandKeySet.has(k)) return;
+        demandKeySet.add(k);
+        if (sd.keys.length < 5000) sd.keys.push(k);
+        sd.days[day] = (Number(sd.days[day]) || 0) + 1;
+        saveState();
+        slowAutoCheck(now);
+    } catch (e) { console.error('[Watcher] talep sayacı:', e.message); }
+}
+
+// Güncellemeyle gelen kurulumda sayaç yoksa geçmiş günleri dışarıdan (stats.js) tohumla; sonra değerlendir.
+function slowDemandInit() {
+    try {
+        const sd = demandState();
+        if (!state.slowDemandSeeded && deps && typeof deps.historicDemand === 'function') {
+            const h = deps.historicDemand(DEMAND_KEEP_DAYS) || {};
+            for (const [d, n] of Object.entries(h)) if (/^\d{4}-\d{2}-\d{2}$/.test(d)) sd.days[d] = Math.max(Number(sd.days[d]) || 0, Number(n) || 0);
+            state.slowDemandSeeded = true;
+            saveState();
+        }
+        slowAutoCheck();
+    } catch (e) { console.error('[Watcher] talep başlangıcı:', e.message); }
+}
+
+// Arayüz ayar formunu okudu (GET /api/watcher): otomatik açılış artık görüldü sayılır.
+function markSlowAutoSeen() {
+    if (config.slowAuto && config.slowAuto.seen !== true) { config.slowAuto = { ...config.slowAuto, seen: true }; saveConfig(); }
+}
 
 const pendingBase = (p) => ({
     ind: p.ind, cariInd: p.cariInd, name: p.name, firma: p.firma, kod: p.kod, phone: p.phone,
@@ -1205,6 +1314,7 @@ async function handleEdited(pool, tbl, key, e, curAmount) {
     const text = renderTemplate(tpl, vars);
     const render = { kind: 'edit', tpl, vars, oldAmount };
 
+    noteDemand(`edit:${tableName()}:${key}:${curAmount}`);
     if (slowOn()) { enqueue(base, c.phone, text, 'Yoğun trafik modu — sırayla gönderilecek', null, true, render); return; }
     if (antiban.inQuietHours()) { enqueue(base, c.phone, text, antiban.quietReason(), null, false, render); return; }
     if (!deps.waStatus().ready) {
@@ -1447,6 +1557,9 @@ async function pollOnce() {
 
             const targets = (config.sendAllPhones && Array.isArray(c.phones) && c.phones.length) ? c.phones : [c.phone];
             for (const phone of targets) {
+                // Talep sayacı (otomatik yoğun trafik): bu mesaj gitmek istiyor. Eşik burada aşılırsa
+                // mod açılır ve aşağıdaki slowOn() dalı bu mesajı da sıraya alır (anında gitmez).
+                noteDemand(`doc:${tbl}:${row.IND}:${phone}`);
                 // Yoğun trafik: hiçbir mesaj anında gitmez; processPending aralıklı gönderir.
                 if (slowOn()) { enqueue(base, phone, text, 'Yoğun trafik modu — sırayla gönderilecek', rule.media, true, render); queued++; continue; }
                 // Gece penceresi: saat dışındaysa kuyruğa al, pencere açılınca gönderilir.
@@ -1523,7 +1636,17 @@ function setConfig(patch) {
         const arr = Array.isArray(patch.rules) ? patch.rules : [];
         next.rules = arr.map(r => normalizeRule(r, prevRules.find(p => p.id === r.id)));
     }
-    if ('slowMode' in patch) next.slowMode = patch.slowMode === true;
+    if ('slowMode' in patch) {
+        let want = patch.slowMode === true;
+        if (config.slowMode === true && !want) {
+            // Açılışı arayüz görmediyse bu false bayat formdan gelir: modu kapatma, opt-out yazma.
+            if (config.slowAuto && config.slowAuto.seen !== true) want = true;
+            else { next.slowAutoOptOut = true; next.slowAuto = null; }
+        } else if (config.slowMode !== true && want) {
+            next.slowAutoOptOut = false; next.slowAuto = null;      // kullanıcı kendisi açtı
+        }
+        next.slowMode = want;
+    }
     config = next;
     // Yoğun trafik alanları normalize (UI metin gönderir); slowCfg aynı sınırları kullanır.
     const sc = slowCfg();
@@ -1545,6 +1668,7 @@ function getStatus() {
         slowMode: slowOn(), slowMinMin: slowCfg().min, slowMaxMin: slowCfg().max,
         slowStart: minToHhmm(slowCfg().start), slowEnd: minToHhmm(slowCfg().end),
         slow: slowStatus(),
+        slowAuto: slowOn() && config.slowAuto ? { enabledAt: config.slowAuto.enabledAt, reason: config.slowAuto.reason } : null,
         docsCount: Object.values(docs).reduce((n, b) => n + Object.keys(b).length, 0),
         rules: (config.rules || []).map(r => ({
             id: r.id, docType: r.docType, name: r.name, enabled: r.enabled, izahatCodes: r.izahatCodes,
@@ -1575,4 +1699,6 @@ module.exports = {
     setRuleMedia, clearRuleMedia, clearPending,
     // Yoğun trafik modunun ortak gönderim hakkı (e-Fatura PDF, ShopStar de kullanır).
     slowPeek, slowTake, slowDeadline: slowDeadlineFor, slowActive: slowOn,
+    // Otomatik açma: kaynaklar talebi bildirir; arayüz formu okuyunca markSlowAutoSeen.
+    noteDemand, markSlowAutoSeen,
 };

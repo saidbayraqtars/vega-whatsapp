@@ -318,6 +318,14 @@ class Integration {
         return list.sort((a, b) => (Date.parse(a.queuedAt) || 0) - (Date.parse(b.queuedAt) || 0) || Number(a.ind) - Number(b.ind));
     }
 
+    // Yoğun trafik modunun otomatik açılışı: bu fatura PDF'i gitmek istiyor (tekil anahtar, günde bir kez sayılır).
+    noteDemand(ctx, row) {
+        try {
+            const s = this.host.slow;
+            if (s && typeof s.demand === 'function') s.demand('ef:' + this.documentKey(ctx, row));
+        } catch { /* sayaç kritik değil */ }
+    }
+
     queuedCount() { return this.queuedDocs().length; }
 
     // "Birikmiş mesajları temizle": sıradaki faturalar silinir. Durum 'skipped' kalır;
@@ -369,6 +377,7 @@ class Integration {
             const old = this.state.doc(key);
             if (old && (old.status === 'sent' || old.status === 'skipped' || old.status === 'queued' || old.status === 'gaveup')) continue;
             if (old && old.status === 'error' && this.backoffUntil(old)) continue;   // yeniden deneme zamani gelmedi
+            this.noteDemand(ctx, row);
             this.state.setDoc(key, {
                 status: 'queued', queuedAt, contextKey: ctxKey, ind: Number(row.IND), belgeNo: row.BELGENO,
                 cariInd: row.CARIIND, type: row.DOCUMENT_TYPE, amount: row.TUTAR,
@@ -766,6 +775,16 @@ class Integration {
                 rows = await db.readyDocuments(pool, ctx, { afterInd: stateCtx.scanAfter, limit: 50 });
             }
             if (!rows.length) return { processed: 0, context: ctxKey };
+
+            // Yoğun trafik modunun otomatik açılışı: bu turdaki faturalar sayılır. Eşik aşılıp mod
+            // açıldıysa PDF'ler anında gitmez, sıraya alınıp ortak hakla tek tek gider.
+            for (const row of rows) this.noteDemand(ctx, row);
+            if (this.slowActive()) {
+                const queuedNow = await this.enqueueNew(pool, ctx, ctxKey, stateCtx);
+                const drained = await this.drainQueued(pool, ctx, { slow: true });
+                this.lastResult = { context: ctxKey, slow: true, queuedNow, queue: this.queuedCount(), ...drained };
+                return this.lastResult;
+            }
 
             // Imlec yalniz gercekten ele alinan satira kadar ilerler. Tur batch
             // sinirinda ya da kota kapisinda kesilirse kalan satirlar bir sonraki

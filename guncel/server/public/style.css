@@ -271,6 +271,8 @@ h2 { font-size: 16px; margin: 0 0 12px; display: flex; align-items: center; gap:
     display: grid; grid-template-columns: 1fr 400px; gap: 16px; align-items: start;
 }
 @media (max-width: 1100px) { .wrap { grid-template-columns: 1fr; } }
+/* Izgara hücresi içeriği kadar genişlemesin (uzun firma adı / geniş tablo sayfayı yatay taşırmasın). */
+.wrap > * { min-width: 0; }
 
 /* Tek sütunlu sade ekranlar (belge mesajları / hatırlatma) */
 /* Dış kutu başlıkla aynı genişlikte (sola hizalı), içerik okunur genişlikte kalır. */
@@ -351,7 +353,7 @@ h2 { font-size: 16px; margin: 0 0 12px; display: flex; align-items: center; gap:
 .link-danger:hover { text-decoration: underline; }
 
 .toolbar { display: flex; gap: 10px; margin-bottom: 12px; align-items: center; flex-wrap: wrap; }
-.toolbar select { width: auto; min-width: 150px; }
+.toolbar select { width: auto; min-width: 150px; max-width: 100%; }
 .toolbar input[type=text] { width: auto; flex: 1; min-width: 170px; }
 .check {
     display: flex; align-items: center; gap: 9px;
@@ -377,6 +379,8 @@ h2 { font-size: 16px; margin: 0 0 12px; display: flex; align-items: center; gap:
 .bubble-cap { font-size: 11.5px; color: var(--muted); margin-top: 10px; text-transform: uppercase; letter-spacing: .06em; }
 
 /* ─── Cari tablo ─── */
+/* Hesap Extresi: uzun ünvan/kod kırılsın, İşlem sütunu dar pencerede de görünür kalsın. */
+#ex_body td:nth-child(-n+2) { overflow-wrap: anywhere; }
 .tablewrap { max-height: 56vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 thead th {
