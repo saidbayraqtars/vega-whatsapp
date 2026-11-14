@@ -51,7 +51,7 @@ const KEEP_DAYS = 60;
 const AUTO_CHANNELS = new Set(['belge', 'reminder', 'shopstar']);
 const MAX_ENGAGE = 6000;
 const ENGAGE_TTL_MS = 45 * 24 * 60 * 60 * 1000;
-// VARSAYILAN AÇIK (11 Tem 2026): kapalıyken canlı bir kurulumda 31 mesaj gidip 0 yanıt
+// Tarihçe — 11 Tem 2026'da VARSAYILAN AÇIK yapılmıştı (14 Kas 2026'da yeniden kapalı, aşağıda): kapalıyken canlı bir kurulumda 31 mesaj gidip 0 yanıt
 // geldi → tek yönlü/karşılıksız gönderim spam profili çizdi, numara WhatsApp hesap
 // incelemesine düştü. Bu koruma tam bunun içindi; kapalı varsayılan onu işlevsiz
 // bırakıyordu. Kullanıcı Pano'dan kapatabilir.
@@ -61,7 +61,11 @@ const ENGAGE_TTL_MS = 45 * 24 * 60 * 60 * 1000;
 // reinstateDays: susturulan numara son otomatik mesajından bu kadar gün sonra kendiliğinden geri alınır
 // (streak sıfırlanır, "Durdurulanları sıfırla" ile aynı). Varsayılan 15: Hakan Bey (Vega Yazılım) isteği,
 // 31 Eki 2026 — susturma yalnız şikayet önlemiydi, kalıcı olması istenmiyor. 0 = otomatik geri alma yok.
-const DEFAULT_GUARD = { enabled: true, noReplyLimit: 6, askSaveContact: true, reinstateDays: 15 };
+// VARSAYILAN KAPALI (14 Kas 2026, Said isteği): cevapsız numara susturması müşteri isterse Ayarlar >
+// Ban koruması'ndan açılır. Mevcut kurulumlar GUARD_OFF_MIGRATION ile bir kez kapatılır (bkz. load):
+// eskiden varsayılan açık olduğu ve ayar formu her kayıtta enabled yazdığı için kimse bilerek açmamıştı.
+const DEFAULT_GUARD = { enabled: false, noReplyLimit: 6, askSaveContact: true, reinstateDays: 15 };
+const GUARD_OFF_MIGRATION = '2026-11-14';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const dayKey = (d = new Date()) => d.toISOString().slice(0, 10);
@@ -88,6 +92,13 @@ function load() {
     } catch { /* ilk çalıştırma */ }
     if (!state.engage || typeof state.engage !== 'object') state.engage = {};
     if (!state.guard || typeof state.guard !== 'object') state.guard = {};
+    // Tek seferlik: varsayılan kapalıya geçişte mevcut kurulumda da susturma kapanır. Sonradan
+    // kullanıcı açarsa bu bayrak durduğu için bir daha kapatılmaz.
+    if (state.guardDefaultOff !== GUARD_OFF_MIGRATION) {
+        state.guard.enabled = false;
+        state.guardDefaultOff = GUARD_OFF_MIGRATION;
+        save();
+    }
 }
 function save() {
     try { if (STATE_PATH) fs.writeFileSync(STATE_PATH, JSON.stringify(state)); }
@@ -309,9 +320,8 @@ function pruneEngage() {
 function guardConfig() {
     const g = state.guard || {};
     return {
-        // enabled hiç yazılmamışsa VARSAYILANA düş (açık). `g.enabled === true` demek,
-        // varsayılanı true yapsak bile yeni kurulumda kapalı bırakırdı. Kullanıcı Pano'dan
-        // kapatınca state'e false yazılır ve bu dal onu korur.
+        // enabled hiç yazılmamışsa VARSAYILANA düş (kapalı). Kullanıcı Ayarlar > Ban koruması'ndan
+        // açınca state'e true yazılır ve bu dal onu korur.
         enabled: g.enabled === undefined ? DEFAULT_GUARD.enabled : g.enabled === true,
         noReplyLimit: Math.max(1, Number(g.noReplyLimit) || DEFAULT_GUARD.noReplyLimit),
         askSaveContact: g.askSaveContact === undefined ? DEFAULT_GUARD.askSaveContact : g.askSaveContact === true,

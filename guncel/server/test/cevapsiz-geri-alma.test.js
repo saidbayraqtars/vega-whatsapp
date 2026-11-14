@@ -16,6 +16,7 @@ function taze(t, baslangic = '2026-11-02T09:00:00Z') {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vega-stats-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     stats.configure(dir);
+    stats.setGuard({ enabled: true });   // 2026-11-14'ten beri varsayılan kapalı; bu testler açık korumayı sınar
     return { stats, dir };
 }
 
@@ -125,6 +126,48 @@ test('toplu geri alma: yalnız süresi dolanlar açılır, özet ve kayıt buna 
     })();
     assert.equal(yeni.isSuspended('905000000001'), false);
     assert.equal(yeni.isSuspended('905000000002'), true);
+});
+
+test('varsayılan kapalı: yeni kurulumda cevapsız numara susturulmaz; kullanıcı açınca çalışır ve kalıcıdır', (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-14T09:00:00Z') });
+    delete require.cache[require.resolve('../stats')];
+    const stats = require('../stats');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vega-stats-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    stats.configure(dir);
+    assert.equal(stats.guardConfig().enabled, false);
+    assert.equal(stats.engageSummary().enabled, false);
+    sustur(stats, NUMARA, 20);
+    assert.equal(stats.isSuspended(NUMARA), false, 'kapalıyken 20 cevapsız mesajda bile susturma yok');
+    // Kullanıcı açar: geçmiş cevapsız seri hemen etkili olur, yeniden açılışta açık kalır.
+    stats.setGuard({ enabled: true });
+    assert.equal(stats.isSuspended(NUMARA), true);
+    delete require.cache[require.resolve('../stats')];
+    const yeni = require('../stats');
+    yeni.configure(dir);
+    assert.equal(yeni.guardConfig().enabled, true, 'kullanıcının açtığı ayar güncelleme geçişiyle kapanmaz');
+});
+
+test('güncelleme geçişi: eski kurulumda kayıtlı "açık" ayar bir kez kapanır, diğer ayarlar korunur', (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-14T09:00:00Z') });
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vega-stats-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(dir, 'data'));
+    // Eski sürümün yazdığı stats.json: form kaydı enabled:true yazmış, numara susturulu.
+    fs.writeFileSync(path.join(dir, 'data', 'stats.json'), JSON.stringify({
+        days: {}, engage: { [NUMARA]: { out: 8, inn: 0, streak: 8, lastOutAt: Date.now(), lastInAt: 0 } },
+        guard: { enabled: true, noReplyLimit: 4, askSaveContact: false, reinstateDays: 9 },
+    }));
+    delete require.cache[require.resolve('../stats')];
+    const stats = require('../stats');
+    stats.configure(dir);
+    const g = stats.guardConfig();
+    assert.equal(g.enabled, false);
+    assert.equal(g.noReplyLimit, 4); assert.equal(g.askSaveContact, false); assert.equal(g.reinstateDays, 9);
+    assert.equal(stats.isSuspended(NUMARA), false, 'susturulu numaraya yeniden gönderilebilir');
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, 'data', 'stats.json'), 'utf8'));
+    assert.equal(disk.guard.enabled, false);
+    assert.equal(disk.guardDefaultOff, '2026-11-14');
 });
 
 test('açılışta (configure) süresi dolmuş susturmalar geri alınır: uygulama kapalıyken geçen günler sayılır', (t) => {
