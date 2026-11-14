@@ -58,6 +58,11 @@ const CHANNEL = 'shopstar';
 // Canlı vaka (2026-11-13): yeni cihaz bağlandıktan hemen sonra 86 borç hatırlatması
 // 2 saatte gitti, hesap kısıtlandı.
 const OVERDUE_CHANNEL = 'shopstar-overdue';
+// Geciken taksit hatırlatmaları (borç mesajı = en yüksek ban riski) birbirinden bu kadar aralıkla gider:
+// her hatırlatmadan sonra 20–40 dk rastgele bekleme. Bekleme tick'i kilitlemez (uyku yok): zaman
+// state.overdueNextAt'te saklanır, tahsilat bildirimi akmaya devam eder, yeniden başlatmada seri patlamaz.
+const OVERDUE_GAP_MIN_MS = 20 * 60 * 1000;
+const OVERDUE_GAP_MAX_MS = 40 * 60 * 1000;
 const gateSend = (channel = CHANNEL) => (deps.gate ? deps.gate(channel) : antiban.gate(deps.waStatus().me, null, channel));
 // Yoğun trafik modu (Belge Mesajları > Diğer ayarlar): ShopStar bildirimleri de watcher'daki ORTAK
 // gönderim hakkıyla gider (belge mesajı + e-Fatura PDF + ShopStar tek saat). deps.slow verilmezse
@@ -138,8 +143,9 @@ const DEFAULT_CONFIG = {
 
 let config = clone(DEFAULT_CONFIG);
 // state: { wm: {prefix: lastInd}, payQueue: [], paySent: {key: iso},
-//          overdueSent: {"firma:ind": iso}, overdueTried: {"firma:ind": {status, at}}, overdueRunDate }
-let state = { wm: {}, payQueue: [], paySent: {}, overdueSent: {}, overdueTried: {}, overdueRunDate: null };
+//          overdueSent: {"firma:ind": iso}, overdueTried: {"firma:ind": {status, at}}, overdueRunDate,
+//          overdueNextAt: sıradaki geciken hatırlatmanın en erken zamanı (epoch ms) }
+let state = { wm: {}, payQueue: [], paySent: {}, overdueSent: {}, overdueTried: {}, overdueRunDate: null, overdueNextAt: null };
 let log = [];
 
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
@@ -183,6 +189,8 @@ function mergeConfig(raw) {
 function loadAll() {
     config = mergeConfig(readJson(CONFIG_PATH, null));
     const st = readJson(STATE_PATH, null);
+    // Her yüklemede varsayılanlardan başla: önceki yüklemenin (örn. overdueNextAt) bellekte kalan değerleri sızmasın.
+    state = { wm: {}, payQueue: [], paySent: {}, overdueSent: {}, overdueTried: {}, overdueRunDate: null, overdueNextAt: null };
     if (st && typeof st === 'object') state = { ...state, ...st };
     const lg = readJson(LOG_PATH, null);
     if (Array.isArray(lg)) log = lg;
@@ -659,13 +667,30 @@ function overdueText(c, contact, bizFirma) {
     });
 }
 
+// İki hatırlatma arası rastgele bekleme (20–40 dk).
+const overdueGap = () => rand(OVERDUE_GAP_MIN_MS, OVERDUE_GAP_MAX_MS);
+const hhmm = (ms) => { const d = new Date(ms); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`; };
+// Bekleme sürüyorsa bitiş zamanı (epoch ms), yoksa null. Saat geri alınmışsa (bitiş makul üst sınırdan
+// uzak) kayıt geçersiz sayılır: hatırlatmalar sonsuza dek kilitli kalmasın.
+function overdueWaitUntil(now = Date.now()) {
+    const t = Number(state.overdueNextAt);
+    if (!Number.isFinite(t) || t <= now) return null;
+    if (t - now > OVERDUE_GAP_MAX_MS + 60 * 1000) return null;
+    return t;
+}
+
+// Bir turda EN FAZLA bir hatırlatma gider; ardından overdueNextAt kurulur ve tur "yarıda" döner
+// (overdueRunDate işaretlenmez, bekleme bitince sonraki tick sürdürür). Atlanan adaylar
+// (tutar altı, zaten hatırlatıldı, WA yok…) beklemeyi tüketmez: aynı turda sıradakine geçilir.
+// Aday kalmayınca tur tamamlanır. Elle tetiklemede (manual) overdueNextAt yok sayılır, ama o da
+// tek mesaj atıp kalanı aynı tempoyla otomatik akışa bırakır.
 async function runOverdue({ manual = false } = {}) {
     const { pool, T } = await readyPool();
     if (!deps.waStatus().ready) return { aborted: true, reason: 'WhatsApp bağlı değil' };
     const cands = await overdueCandidates(pool, T);
     const contacts = await resolveContacts(cands.map(c => c.ind));
     const bizFirma = await getBizFirma();
-    let sent = 0, skipped = 0, interrupted = false, stopReason = null;
+    let sent = 0, skipped = 0, interrupted = false, stopReason = null, nextAt = null;
 
     for (const c of cands) {
         if (!deps.waStatus().ready) { interrupted = true; stopReason = 'WhatsApp bağlı değil'; break; }
@@ -707,16 +732,28 @@ async function runOverdue({ manual = false } = {}) {
             state.overdueTried[custKey(c.ind)] = { status: res.status, at: nowIso, error: res.error };
             pushLog({ ...logBase, status: res.status, error: res.error });
         }
+        if (res.ok) {
+            // Gerçek gönderim oldu: sıradaki hatırlatma için 20–40 dk bekleme kur, turu bırak.
+            nextAt = Date.now() + overdueGap();
+            state.overdueNextAt = nextAt;
+            saveState();
+            interrupted = true;
+            break;
+        }
         saveState();
-        // Tahsilat mesajı yüksek risk: insansı tempo, her 20 mesajda uzun mola.
+        // Başarısız deneme sonrası kısa insansı duraklama (bekleme yalnız gerçek gönderimde kurulur).
         // Yoğun trafikte aralığı ortak hak belirler (bir sonraki turda take() bekletir).
         if (slot) continue;
-        if (res.ok && sent % 20 === 0) await sleep(rand(60000, 150000));
-        else await sleep(rand(12000, 30000));
+        await sleep(rand(12000, 30000));
     }
-    const note = `${sent} gönderildi${skipped ? `, ${skipped} atlandı` : ''}${interrupted ? ` (durdu: ${stopReason})` : ''}`;
+    let note = `${sent} gönderildi${skipped ? `, ${skipped} atlandı` : ''}`;
+    if (nextAt) {
+        note += manual
+            ? ` — kalanlar 20–40 dk arayla otomatik gönderilir${config.overdue.enabled ? '' : ' (Geciken taksit hatırlatması kapalı: açılmadıkça gitmez)'}, sıradaki ${hhmm(nextAt)}`
+            : ` — sıradaki hatırlatma ${hhmm(nextAt)}`;
+    } else if (interrupted) note += ` (durdu: ${stopReason})`;
     lastOverdueResult = { note, at: new Date().toISOString() };
-    return { sent, skipped, total: cands.length, interrupted, stopReason, note };
+    return { sent, skipped, total: cands.length, interrupted, stopReason, nextAt, paced: !!nextAt, note };
 }
 
 // Günlük pencere: saat geldiyse ve bugün tamamlanmadıysa çalış. Tavan/saat yüzünden
@@ -725,6 +762,8 @@ function overdueDueReason(now = new Date()) {
     const o = config.overdue;
     if (!o.enabled) return 'kapalı';
     if (state.overdueRunDate === localYmd(now)) return 'bugün tamamlandı';
+    const wait = overdueWaitUntil(now.getTime());
+    if (wait) return `sıradaki hatırlatma ${hhmm(wait)}`;
     const [h, m] = String(o.sendTime || '10:00').split(':').map(Number);
     const target = new Date(now); target.setHours(h || 0, m || 0, 0, 0);
     if (now < target) return `saati gelmedi (${o.sendTime})`;
@@ -805,6 +844,7 @@ function getStatus() {
         watermark: prefix() ? (state.wm[prefix()] ?? null) : null,
         overdueDue: overdueDueReason(),
         overdueRunDate: state.overdueRunDate,
+        overdueNextAt: overdueWaitUntil(),
         lastTickAt, lastError, lastPayResult, lastOverdueResult,
     };
 }
@@ -922,6 +962,8 @@ async function sendOverdueOne(ind) {
     if (res.ok) {
         state.overdueSent[custKey(indNum)] = new Date().toISOString();
         delete state.overdueTried[custKey(indNum)];
+        // Elle tek gönderimden hemen sonra otomatik akış da göndermesin: bekleme ileri alınır.
+        state.overdueNextAt = Math.max(overdueWaitUntil() || 0, Date.now() + overdueGap());
         saveState();
         pushLog({ ...logBase, phone: res.phones.join(', '), status: 'sent', message: text, error: res.error });
         return { success: true, message: 'Gönderildi' };
@@ -957,4 +999,5 @@ module.exports = {
     getConfig, setConfig, getStatus, getLog, clearPending,
     previewOverdue, previewPayments, sendOverdueOne, sendTest, detectDefault,
     runOverdueNow: () => runOverdue({ manual: true }),
+    OVERDUE_GAP_MIN_MS, OVERDUE_GAP_MAX_MS,
 };

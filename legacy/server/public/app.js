@@ -4210,7 +4210,7 @@ async function ssRenderPreview() {
         $('sspvTitle').textContent = 'Geciken taksit — kime ne gidecek';
         const r = await api('/shopstar/overdue/preview');
         if (!r.success) { $('sspvMeta').textContent = r.message || 'Okunamadı.'; body.innerHTML = ''; return; }
-        $('sspvMeta').innerHTML = `Geciken müşteri: <b>${r.total}</b> &nbsp;•&nbsp; Gönderilecek: <b>${r.willSend}</b> &nbsp;—&nbsp; <span class="muted">hiçbiri henüz GÖNDERİLMEDİ. Günlük gönderim tavanı dolunca kalanlar ertesi gün sürer.</span>`;
+        $('sspvMeta').innerHTML = `Geciken müşteri: <b>${r.total}</b> &nbsp;•&nbsp; Gönderilecek: <b>${r.willSend}</b> &nbsp;—&nbsp; <span class="muted">hiçbiri henüz GÖNDERİLMEDİ. Hatırlatmalar ban riskine karşı tek tek, 20–40 dakika arayla gider; o gün gitmeyenler ertesi gün sürer.</span>`;
         $('sspvConfirm').style.display = r.willSend ? '' : 'none';
         body.innerHTML = r.rows.length ? r.rows.slice(0, 300).map(x => `
             <div class="logline" style="display:block; padding:10px 12px; opacity:${x.willSend ? 1 : 0.6}">
@@ -4264,7 +4264,7 @@ $('sspvBody').onclick = async (e) => {
 };
 
 $('sspvConfirm').onclick = async () => {
-    if (!confirm('Listede "Gönderilecek" görünen TÜM müşterilere şimdi hatırlatma gönderilecek. Devam edilsin mi?')) return;
+    if (!confirm('Listede "Gönderilecek" görünen ilk müşteriye şimdi hatırlatma gönderilecek; kalanlar 20–40 dakika arayla, sırayla otomatik gider (Geciken taksit hatırlatması açıksa). Devam edilsin mi?')) return;
     const btn = $('sspvConfirm'); btn.disabled = true; btn.textContent = 'Gönderiliyor...';
     try {
         const r = await api('/shopstar/overdue/run', { method: 'POST' });
