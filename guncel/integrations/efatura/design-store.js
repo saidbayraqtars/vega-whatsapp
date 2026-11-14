@@ -2,6 +2,7 @@
 // Hedef dosya adini istemci BELIRLEMEZ: yalniz tur (invoice | earchive) gelir.
 const fs = require('fs');
 const path = require('path');
+const { firmaTag } = require('./renderer');
 
 const MAX_BYTES = 3 * 1024 * 1024;
 const KINDS = { invoice: 'invoice.xslt', earchive: 'earchive.xslt' };
@@ -45,10 +46,20 @@ function writeAtomic(designsDir, name, buf) {
 
 // Hedef ad sunucuda uretilir; tur satirdan gelir. Dosya adi VKN'li ise <tur>_<vkn>.xslt yazilir
 // (cok firma) ve duz <tur>.xslt henuz yoksa yedek olarak o da yazilir. Donus: yazilan adlar.
-function saveDesign(designsDir, kind, buf, originalName) {
+// opts.firmaNo verilirse (Firmalar ekrani) hedef <tur>_F<firma>.xslt olur; duz yedek ve VKN'li
+// ad YAZILMAZ: bir firmanin dizayni baska firmanin yedegi olmasin.
+function saveDesign(designsDir, kind, buf, originalName, opts = {}) {
     const plain = KINDS[kind];
     if (!plain) throw new Error('Geçersiz dizayn türü.');
     validateXslt(buf);
+    if (opts && opts.firmaNo != null && opts.firmaNo !== '') {
+        const tag = firmaTag(opts.firmaNo);
+        if (!tag) throw new Error('Geçersiz firma.');
+        fs.mkdirSync(designsDir, { recursive: true });
+        const own = `${kind}_${tag}.xslt`;
+        writeAtomic(designsDir, own, buf);
+        return [own];
+    }
     fs.mkdirSync(designsDir, { recursive: true });
     const vkn = vknFromName(originalName);
     const names = [];

@@ -417,9 +417,16 @@ function profileForFirma(req, firmaNo) {
     return profiles.forFirma(f);
 }
 
-// e-Fatura PDF entegrasyonu tek firmanın işi (ProgramData\Vega WhatsApp\efatura tek durum
-// klasörü, tek VKN/dizayn takımı). Çok firmada hangi profile ait olduğu profildeki `efatura`
-// işaretiyle belirlenir; yoksa ilk (eski) firma.
+// e-Fatura PDF entegrasyonu (ProgramData\Vega WhatsApp\efatura ortak durum klasörü; durum
+// firma+dönem bağlamıyla ayrık). Çok firmada hangi profillerde çalışacağı profildeki `efatura`
+// işaretiyle belirlenir (birden çok firma işaretlenebilir; her firmanın dizaynı ayrı seçilir);
+// hiçbiri işaretli değilse ilk (eski) firma.
+function integrationOwnerIds() {
+    const flagged = profiles.enabled().filter((p) => p.efatura);
+    return flagged.length ? flagged.map((p) => p.id) : [integrationOwnerId()];
+}
+
+// Ana (yedek) sahip: işaretli ilk firma; firmaya bağlı olmayan çağrılar bunu kullanır.
 function integrationOwnerId() {
     const en = profiles.enabled();
     const flagged = en.find((p) => p.efatura);
@@ -1488,7 +1495,10 @@ app.post('/api/integrations/efatura/design', express.raw({ type: () => true, lim
     const ef = integrations.instance('efatura');
     if (!ef || typeof ef.saveDesign !== 'function') return res.json({ success: false, message: 'e-Fatura entegrasyonu yüklü değil.' });
     try {
-        const names = ef.saveDesign(String(req.query.kind || ''), Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0), String(req.query.name || ''));
+        // ?firmaNo= verilirse dizayn o firmaya özel kaydedilir (invoice_F<firma>.xslt).
+        const firmaNo = req.query.firmaNo == null ? '' : String(req.query.firmaNo);
+        if (firmaNo && !/^\d{1,6}$/.test(firmaNo)) return res.json({ success: false, message: 'Geçersiz firma.' });
+        const names = ef.saveDesign(String(req.query.kind || ''), Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0), String(req.query.name || ''), firmaNo ? { firmaNo } : undefined);
         res.json({ success: true, name: names[0], names });
     } catch (e) {
         res.json({ success: false, message: e.message });
@@ -3028,6 +3038,18 @@ function accountProfiles(accountId) {
         .map((p) => ({ id: p.id, label: profileLabel(p), firmaNo: p.firmaNo, enabled: p.enabled }));
 }
 
+// Firmalar ekranı: bu firmanın e-Fatura / e-Arşiv dizaynı seçili mi. Kutu henüz işaretli olmasa
+// da "işaretlenirse" durumu hesaplanır (kart kutu işaretlenince satırları hemen gösterir):
+// bu firmayla birlikte birden çok e-Fatura firması olacaksa yalnız firmaya seçilmiş dizayn sayılır.
+function efaturaDesignOf(p) {
+    try {
+        const ef = integrations.instance('efatura');
+        if (!ef || typeof ef.designStatus !== 'function') return null;
+        const others = profiles.enabled().filter((x) => x.efatura && x.id !== p.id).length;
+        return ef.designStatus(p.firmaNo, { multi: others + 1 > 1 });
+    } catch { return null; }
+}
+
 function describeProfile(p) {
     const ln = lineOf(p);
     const acc = p.waAccount ? accounts.list().find((a) => a.id === p.waAccount) : null;
@@ -3038,6 +3060,7 @@ function describeProfile(p) {
     return {
         id: p.id, firmaNo: p.firmaNo, donemNo: p.donemNo, label: p.label || '', name: profileLabel(p),
         enabled: p.enabled, isDefault: p.isDefault, efatura: !!p.efatura,
+        efaturaDesign: efaturaDesignOf(p),
         waAccount: p.waAccount || null,
         line: {
             mode: ln.mode,
@@ -3734,7 +3757,7 @@ function configureEngineSet(set, profile) {
         gate: (ch) => wa.gate(ch, null),
         recordSent: () => { /* sayaç gönderim yolunda işlendi */ },
         // e-Fatura PDF'i yalnız entegrasyonun sahibi firmanın satış faturalarını üstlenir.
-        isDocumentClaimed: item => integrationOwnerId() === pid && integrations.claimsWatcherDocument(item),
+        isDocumentClaimed: item => integrationOwnerIds().includes(pid) && integrations.claimsWatcherDocument(item),
         baseDir,
         // {firmaadi} imzası: Firma Bilgileri (TBLFIRMA + kullanıcı override) adı.
         getFirmaName,
@@ -3757,9 +3780,11 @@ function configureEngineSet(set, profile) {
             let n = 0;
             try { n += Number(shopstar.getStatus().payQueue) || 0; } catch { /* yok say */ }
             try {
-                if (integrationOwnerId() === pid) {
+                if (integrationOwnerIds().includes(pid)) {
                     const ef = integrations.instance('efatura');
-                    if (ef && typeof ef.queuedCount === 'function') n += ef.queuedCount();
+                    // Her firma yalnız kendi bağlamının sırasını sayar (sahipsiz eski kayıtlar ana sahibe).
+                    if (ef && typeof ef.queuedCountForOwner === 'function') n += ef.queuedCountForOwner(pid, pid === integrationOwnerId());
+                    else if (ef && typeof ef.queuedCount === 'function') n += ef.queuedCount();
                 }
             } catch { /* yok say */ }
             return n;
@@ -3903,48 +3928,68 @@ activeCari.configure({ getPool: () => pool, sql });
 
 // Program Files\Vega WhatsApp\integrations altindaki eklentiler. Kod/dizayn
 // kurulum klasorunde, degisen durum ve loglar C:\ProgramData\Vega WhatsApp'ta.
-// e-Fatura tek durum klasörü ve tek VKN/dizayn takımıyla çalışır → tek firmaya (sahibine) bağlıdır;
-// WhatsApp gönderimi de o firmanın hattından gider (integrationOwnerId).
-const ownerWa = () => waFor(integrationOwnerId());
-const ownerSet = () => engines.of(integrationOwnerId()) || engines.of(profiles.DEFAULT_ID);
+// e-Fatura: işaretli her firma kendi bağlamında (firma+dönem) çalışır; WhatsApp gönderimi, ortak
+// gönderim hakkı ve "Son gönderilenler" kaydı o firmanın hattından/motorundan yürür (forOwner).
+// Firma kimliği verilmeyen çağrılar ana sahibe (integrationOwnerId) gider.
+const ownerFns = (idFn) => {
+    const wa = () => waFor(idFn());
+    const set = () => engines.of(idFn()) || engines.of(profiles.DEFAULT_ID);
+    return {
+        waSend: (...a) => wa().send(...a),
+        waDelete: (...a) => wa().del(...a),
+        waStatus: () => wa().status(),
+        checkOnWhatsApp: (...a) => wa().check(...a),
+        gate: (ch) => wa().gate(ch, null),
+        // Yoğun trafik modu (Belge Mesajları > Diğer ayarlar) e-Fatura PDF'i için de geçerli: sahibi
+        // firmanın watcher'ındaki ortak gönderim hakkı kullanılır (belge mesajı + PDF + ShopStar tek saat).
+        slow: {
+            active: () => { try { return set().watcher.slowActive() === true; } catch { return false; } },
+            take: () => set().watcher.slowTake(),
+            deadline: (from) => { try { return set().watcher.slowDeadline(from); } catch { return null; } },
+            demand: (key) => { try { set().watcher.noteDemand(key); } catch { /* sayaç kritik değil */ } },
+        },
+        // "Carideki tüm telefonlara gönder" belge mesajı gibi e-Fatura PDF'ine de uygulanır.
+        getWatcherOptions: () => {
+            try { const w = set().watcher.getConfig(); return { sendAllPhones: !!(w && w.sendAllPhones) }; }
+            catch { return { sendAllPhones: false }; }
+        },
+        // Entegrasyon sonuçları "Son gönderilenler" listesinde görünsün.
+        log: (entry) => { try { set().watcher.logEntry(entry); } catch { /* log kritik değil */ } },
+    };
+};
+const efaturaUiContext = () => {
+    const c = loadConfigFile();
+    let w = null;
+    try { w = watcher.getConfig(); } catch { /* ayar henüz yok */ }
+    const ui = (c && c.uiContext) || {};
+    return {
+        firmaNo: ui.firmaNo || (w && w.firmaNo) || null,
+        donemNo: ui.donemNo || (w && w.donemNo) || null,
+    };
+};
 integrations.configure({
     getPool: () => pool,
     sql,
     resolveCariContacts,
-    waSend: (...a) => ownerWa().send(...a),
-    waDelete: (...a) => ownerWa().del(...a),
-    waStatus: () => ownerWa().status(),
-    checkOnWhatsApp: (...a) => ownerWa().check(...a),
-    gate: (ch) => ownerWa().gate(ch, null),
-    // Yoğun trafik modu (Belge Mesajları > Diğer ayarlar) e-Fatura PDF'i için de geçerli: sahibi
-    // firmanın watcher'ındaki ortak gönderim hakkı kullanılır (belge mesajı + PDF + ShopStar tek saat).
-    slow: {
-        active: () => { try { return ownerSet().watcher.slowActive() === true; } catch { return false; } },
-        take: () => ownerSet().watcher.slowTake(),
-        deadline: (from) => { try { return ownerSet().watcher.slowDeadline(from); } catch { return null; } },
-        demand: (key) => { try { ownerSet().watcher.noteDemand(key); } catch { /* sayaç kritik değil */ } },
-    },
+    ...ownerFns(integrationOwnerId),
     getEnabled: () => { const c = loadConfigFile(); return (c && c.efatura) || null; },
-    // "Carideki tüm telefonlara gönder" belge mesajı gibi e-Fatura PDF'ine de uygulanır.
-    getWatcherOptions: () => {
-        try { const w = ownerSet().watcher.getConfig(); return { sendAllPhones: !!(w && w.sendAllPhones) }; }
-        catch { return { sendAllPhones: false }; }
+    // İşaretli her e-Fatura firması için bağlam. Hiçbiri işaretli değilse eski davranış (tek bağlam).
+    getContexts: () => {
+        if (profiles.isExplicit()) {
+            return integrationOwnerIds().map((id) => {
+                const o = profiles.get(id);
+                return { ownerId: id, firmaNo: (o && o.firmaNo) || null, donemNo: (o && o.donemNo) || null };
+            });
+        }
+        return [{ ownerId: integrationOwnerId(), ...efaturaUiContext() }];
     },
-    // Entegrasyon sonuclari "Son gönderilenler" listesinde görünsün.
-    log: (entry) => { try { ownerSet().watcher.logEntry(entry); } catch { /* log kritik değil */ } },
+    forOwner: (id) => ownerFns(() => id),
     getContext: () => {
         if (profiles.isExplicit()) {
             const o = profiles.get(integrationOwnerId());
             return { firmaNo: (o && o.firmaNo) || null, donemNo: (o && o.donemNo) || null };
         }
-        const c = loadConfigFile();
-        let w = null;
-        try { w = watcher.getConfig(); } catch { /* ayar henuz yok */ }
-        const ui = (c && c.uiContext) || {};
-        return {
-            firmaNo: ui.firmaNo || (w && w.firmaNo) || null,
-            donemNo: ui.donemNo || (w && w.donemNo) || null,
-        };
+        return efaturaUiContext();
     },
     baseDir,
     electron: (() => { try { return require('electron'); } catch { return null; } })(),

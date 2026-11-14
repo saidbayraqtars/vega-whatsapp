@@ -305,6 +305,12 @@ function profileCard(p, r) {
             </div>
             <div class="field"><label>WhatsApp hattı</label><select class="pf_wa">${accOpts}</select></div>
             ${r.efaturaAvailable ? `<label class="check"><input type="checkbox" class="pf_efatura" ${p.efatura ? 'checked' : ''} /> e-Fatura PDF bu firmada çalışsın</label>` : ''}
+            ${r.efaturaAvailable ? `
+            <div class="ef-steps pf_efdz${p.efatura ? '' : ' hidden'}">
+                <div class="ef-step pf_dz_invoice"><span class="ef-mark"></span><span class="ef-name">e-Fatura dizaynı</span><button class="btn sm pf_pick" data-kind="invoice" type="button"></button></div>
+                <div class="ef-step pf_dz_earchive"><span class="ef-mark"></span><span class="ef-name">e-Arşiv dizaynı</span><button class="btn sm pf_pick" data-kind="earchive" type="button"></button></div>
+            </div>
+            <input type="file" class="pf_dzfile hidden" accept=".xslt,.xsl" />` : ''}
             ${p.warning ? `<div class="pf-warn">${esc(p.warning)}</div>` : ''}
             <div class="err pf_err"></div>
             <div class="acc-foot">
@@ -353,6 +359,47 @@ function profileCard(p, r) {
         if (patch.donemNo && patch.donemNo !== p.donemNo && !confirm('Dönem değişince yeni dönemin mevcut belgelerine mesaj gitmez; izleme bugünden başlar. Devam?')) return;
         await send(patch);
     };
+    // e-Fatura / e-Arşiv dizaynı: bu firmaya özel kaydedilir (Ayarlar'daki akışla aynı: ham bayt → sunucu).
+    const dzFile = card.querySelector('.pf_dzfile');
+    if (dzFile) {
+        const dzState = { invoice: !!(p.efaturaDesign && p.efaturaDesign.invoice), earchive: !!(p.efaturaDesign && p.efaturaDesign.earchive) };
+        const paintDz = () => {
+            for (const kind of ['invoice', 'earchive']) {
+                const row = card.querySelector('.pf_dz_' + kind);
+                const ok = dzState[kind];
+                row.classList.toggle('ok', ok);
+                row.classList.toggle('bad', !ok);
+                const btn = row.querySelector('.pf_pick');
+                btn.textContent = ok ? 'Değiştir' : 'Dizayn seç';
+                btn.classList.toggle('green', !ok);
+                btn.classList.toggle('ghost', ok);
+            }
+        };
+        paintDz();
+        // Kutu işaretlenince dizayn satırları Kaydet beklemeden görünür (dizayn kutudan bağımsız kaydedilir).
+        const efBox = card.querySelector('.pf_efatura'), efRows = card.querySelector('.pf_efdz');
+        if (efBox && efRows) efBox.addEventListener('change', () => efRows.classList.toggle('hidden', !efBox.checked));
+        let pickKind = '';
+        card.querySelectorAll('.pf_pick').forEach((btn) => {
+            btn.onclick = () => { pickKind = btn.dataset.kind; dzFile.value = ''; dzFile.click(); };
+        });
+        dzFile.onchange = async () => {
+            const file = dzFile.files && dzFile.files[0];
+            const kind = pickKind;
+            if (!file || !kind) return;
+            errBox.textContent = '';
+            if (file.size > 3 * 1024 * 1024) { errBox.textContent = 'Dosya çok büyük. Doğru dizayn dosyasını seçin.'; return; }
+            try {
+                const res = await api('/integrations/efatura/design?kind=' + encodeURIComponent(kind)
+                    + '&firmaNo=' + encodeURIComponent(p.firmaNo || '') + '&name=' + encodeURIComponent(file.name), {
+                    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: await file.arrayBuffer(),
+                });
+                if (!res.success) { errBox.textContent = res.message || 'Dizayn kaydedilemedi.'; return; }
+                dzState[kind] = true;
+                paintDz();
+            } catch (e) { errBox.textContent = 'Hata: ' + e.message; }
+        };
+    }
     const del = card.querySelector('.pf_del');
     if (del) del.onclick = async () => {
         if (!confirm(`"${p.name}" silinsin mi?\n\nBu firmanın otomatik mesajları durur. Ayar ve kayıt dosyaları bilgisayarda kalır.`)) return;
@@ -1116,6 +1163,9 @@ function efRow(id, ok, text) {
     el.querySelector('.ef-val').textContent = text;
 }
 
+// Birden fazla firmada e-Fatura çalışıyorsa dizayn Firmalar ekranından, firma başına seçilir.
+function efMulti(ef) { return !!(ef && Array.isArray(ef.contexts) && ef.contexts.length > 1); }
+
 // Açma kutusu işaretliyken eksik adım varsa net uyarı; engellemez.
 function efRenderWarn() {
     const ef = efState;
@@ -1123,7 +1173,14 @@ function efRenderWarn() {
     if (ef && $('ef_enabled').checked) {
         const dz = ef.designReady || {};
         if (!ef.consoleFound) lines.push('Vega e-Fatura programı bulunamadı. Faturalar gönderilmez.');
-        if (!dz.invoice) lines.push('Dizayn seçilmeden faturalar gönderilmez.');
+        if (efMulti(ef)) {
+            // Çok firma: dizayn firma başına; eksik olan firma adıyla yazılır.
+            for (const c of ef.contexts) {
+                const d = c.designReady || {};
+                if (!d.invoice) lines.push(`Firma ${c.firmaNo || '?'}: dizayn seçilmeden faturalar gönderilmez.`);
+                else if (!d.earchive) lines.push(`Firma ${c.firmaNo || '?'}: e-Arşiv dizaynı seçilmeden e-Arşiv faturaları gönderilmez.`);
+            }
+        } else if (!dz.invoice) lines.push('Dizayn seçilmeden faturalar gönderilmez.');
         else if (!dz.earchive) lines.push('e-Arşiv dizaynı seçilmeden e-Arşiv faturaları gönderilmez.');
         if (ef.task === 'kurulum-gerekli') lines.push('Kurulum tamamlanmadan faturalar gönderilmez.');
     }
@@ -1150,6 +1207,10 @@ async function loadEfatura() {
         efRow('ef_rConsole', !!ef.consoleFound, ef.consoleFound ? 'bulundu' : 'bulunamadı');
         efRow('ef_rInvoice', !!dz.invoice, dz.invoice ? 'hazır' : 'seçilmedi');
         efRow('ef_rEarchive', !!dz.earchive, dz.earchive ? 'hazır' : 'seçilmedi');
+        const multi = efMulti(ef);
+        $('ef_rInvoice').classList.toggle('hidden', multi);
+        $('ef_rEarchive').classList.toggle('hidden', multi);
+        $('ef_multiNote').classList.toggle('hidden', !multi);
         for (const [btn, ready] of [['ef_pickInvoice', dz.invoice], ['ef_pickEarchive', dz.earchive]]) {
             $(btn).textContent = ready ? 'Değiştir' : 'Dizayn seç';
             $(btn).classList.toggle('green', !ready);
@@ -1181,6 +1242,7 @@ function toggleEfTest() {
     $('ef_testFields').style.display = $('ef_test').checked ? '' : 'none';
 }
 $('ef_test').onchange = toggleEfTest;
+$('ef_goProfiles').onclick = () => { $('settingsModal').classList.add('hidden'); showView('viewProfiles', 'Firmalar'); };
 $('ef_enabled').onchange = efRenderWarn;
 
 function efMsg(ok, text) {

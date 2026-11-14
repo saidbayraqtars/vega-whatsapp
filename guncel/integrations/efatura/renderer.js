@@ -21,30 +21,48 @@ function supplierVkn(xml) {
 
 const designBase = documentType => (documentType === 'earsiv' ? 'earchive' : 'invoice');
 
-// Vega'nin kendi duzeni: e-Fatura invoice.xslt, e-Arsiv earchive.xslt. Birden
-// fazla firma varsa firmaya ozel invoice_<VKN/TCKN>.xslt once aranir. Kuruluma
-// gomulu yedek dizayn YOK: dosya bulunamazsa belge gonderilmez.
-function designCandidates(designsDir, documentType, xml, configuredVkn) {
+// Firma etiketi: 103 / 0103 / F0103 -> F0103 (db.code ile ayni 4 hane). Gecersizse ''.
+function firmaTag(firmaNo) {
+    const m = String(firmaNo == null ? '' : firmaNo).trim().match(/^F?(\d{1,6})$/i);
+    if (!m) return '';
+    return 'F' + String(Number(m[1])).padStart(4, '0');
+}
+
+// Vega'nin kendi duzeni: e-Fatura invoice.xslt, e-Arsiv earchive.xslt. Siralama:
+// <tur>_F<firma>.xslt (Firmalar ekranindan secilen) -> <tur>_<VKN>.xslt -> duz <tur>.xslt.
+// Birden fazla e-Fatura firmasi varken (allowPlain=false) duz dosya KULLANILMAZ: baska
+// firmanin logosuyla PDF gitmesin. Kuruluma gomulu yedek dizayn YOK: bulunamazsa belge gonderilmez.
+function designCandidates(designsDir, documentType, xml, configuredVkn, opts = {}) {
     const base = designBase(documentType);
     const vkn = String(configuredVkn || supplierVkn(xml) || '').trim().replace(/[^0-9]/g, '');
+    const tag = firmaTag(opts.firmaNo);
     return [
+        tag && path.join(designsDir, `${base}_${tag}.xslt`),
         vkn && path.join(designsDir, `${base}_${vkn}.xslt`),
-        path.join(designsDir, `${base}.xslt`),
+        opts.allowPlain === false ? null : path.join(designsDir, `${base}.xslt`),
     ].filter(Boolean);
 }
 
-// Disa aktarma (yonetici gorevi) calistirilmadan once ucuz on kontrol:
-// bu tur icin klasorde hic dizayn yoksa belgeyi hic isleme alma.
-function hasAnyDesign(designsDir, documentType) {
+// Disa aktarma (yonetici gorevi) calistirilmadan once ucuz on kontrol: bu tur icin klasorde
+// (firma verildiyse o firmaya kullanilabilir) dizayn yoksa belgeyi hic isleme alma.
+// opts verilmezse eski davranis (tek firma).
+function hasAnyDesign(designsDir, documentType, opts = {}) {
     const base = designBase(documentType);
+    const tag = firmaTag(opts.firmaNo);
     try {
-        return fs.readdirSync(designsDir).some(f => f.toLowerCase() === `${base}.xslt`
-            || (f.toLowerCase().startsWith(`${base}_`) && f.toLowerCase().endsWith('.xslt')));
+        const files = fs.readdirSync(designsDir).map(f => f.toLowerCase());
+        if (opts.allowPlain === false) {
+            // Cok firma: duz dosya sayilmaz; firmanin kendi dosyasi ya da VKN'li dosya.
+            const vknRe = base === 'earchive' ? /^earchive_\d{10,11}\.xslt$/ : /^invoice_\d{10,11}\.xslt$/;
+            return (!!tag && files.includes(`${base}_${tag}.xslt`.toLowerCase())) || files.some(f => vknRe.test(f));
+        }
+        return files.some(f => f === `${base}.xslt` || (f.startsWith(`${base}_`) && f.endsWith('.xslt')));
     } catch { return false; }
 }
 
 function selectDesign(opts) {
-    const candidates = designCandidates(opts.designsDir, opts.documentType, opts.xml, opts.invoiceVkn);
+    const candidates = designCandidates(opts.designsDir, opts.documentType, opts.xml, opts.invoiceVkn,
+        { firmaNo: opts.firmaNo, allowPlain: opts.allowPlain });
     const selected = candidates.find(f => fs.existsSync(f));
     if (!selected) {
         throw new Error(`dizayn bulunamadi, gonderilmedi: ${candidates.map(f => path.basename(f)).join(' / ')} (${opts.designsDir})`);
@@ -105,4 +123,4 @@ async function render(opts) {
     return { pdf, design: path.relative(opts.designsDir, selected) };
 }
 
-module.exports = { render, selectDesign, designCandidates, hasAnyDesign, supplierVkn, xmlValue, runXslt, htmlToPdf };
+module.exports = { render, selectDesign, firmaTag, designCandidates, hasAnyDesign, supplierVkn, xmlValue, runXslt, htmlToPdf };

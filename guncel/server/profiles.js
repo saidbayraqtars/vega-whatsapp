@@ -286,7 +286,6 @@ function update(id, patch = {}) {
     }
     if ('efatura' in patch) {
         const on = patch.efatura === true || patch.efatura === 'true';
-        if (on) for (const p of store.profiles) p.efatura = false;   // en çok bir firma
         rec.efatura = on;
     }
     if ('enabled' in patch) {

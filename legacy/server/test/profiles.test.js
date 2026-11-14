@@ -137,14 +137,17 @@ test('hesap silinince ona bağlı profillerin hattı boşalır', (t) => {
     assert.equal(profiles.get('p2').waAccount, null);
 });
 
-test('e-Fatura sahibi en çok bir firma olur', (t) => {
+test('e-Fatura birden çok firmada açılabilir, her firma kendi işaretini taşır', (t) => {
     kur(t);
     profiles.add({ firmaNo: '0102', donemNo: '0003', waAccount: 'a2' });
     profiles.update('p2', { efatura: true });
     assert.equal(profiles.get('p2').efatura, true);
     profiles.update('default', { efatura: true });
     assert.equal(profiles.get('default').efatura, true);
+    assert.equal(profiles.get('p2').efatura, true, 'diğer firmanın işareti kapanmamalı');
+    profiles.update('p2', { efatura: false });
     assert.equal(profiles.get('p2').efatura, false);
+    assert.equal(profiles.get('default').efatura, true);
 });
 
 test('cloud/relay modunda ikinci etkin firma eklenemez', (t) => {

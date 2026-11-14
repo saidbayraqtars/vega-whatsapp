@@ -133,6 +133,9 @@ class Integration {
         this.designsDir = path.join(host.dataDir, 'dizaynlar');
         fs.mkdirSync(this.designsDir, { recursive: true });
         this.logFile = path.join(host.dataDir, 'efatura-log.txt');
+        // Cok firma: baglam anahtari -> sahip firma kimligi (tick'te dolar), baglam basina son sonuc.
+        this.ctxOwners = {};
+        this.ctxResults = {};
         this.timer = null;
         this.running = false;
         this.lastRun = null;
@@ -259,9 +262,60 @@ class Integration {
         fn(`[e-Fatura] ${message}`);
     }
 
-    async currentContext(pool) {
-        const raw = this.host.getContext && this.host.getContext();
+    async currentContext(pool, rawCtx) {
+        const raw = rawCtx !== undefined ? rawCtx : (this.host.getContext && this.host.getContext());
         return await db.resolveContext(pool, raw);
+    }
+
+    // ---- Cok firma ----------------------------------------------------------------------
+    // e-Fatura'si acik firmalarin listesi: host.getContexts() -> [{ ownerId, firmaNo, donemNo }].
+    // Yoksa (eski kurulum/test) host.getContext() ile TEK baglam, ana host ile.
+    listContexts() {
+        if (typeof this.host.getContexts === 'function') {
+            let arr = [];
+            try { arr = this.host.getContexts() || []; } catch (e) { this.log('WARN', `firma listesi okunamadi: ${e.message}`); }
+            return arr.map(c => ({ ownerId: c.ownerId == null ? null : c.ownerId, raw: { firmaNo: c.firmaNo, donemNo: c.donemNo } }));
+        }
+        return [{ ownerId: null, raw: this.host.getContext ? this.host.getContext() : undefined }];
+    }
+
+    // Birden fazla firma varken duz <tur>.xslt kullanilmaz (baska firmanin logosu gitmesin).
+    contextCount() {
+        if (typeof this.host.getContexts !== 'function') return 1;
+        try { return Math.max(1, (this.host.getContexts() || []).length); } catch { return 1; }
+    }
+
+    // Bir sahip firmanin host'u (WhatsApp hatti, ortak gonderim hakki, log...). Yoksa ana host.
+    scopedHost(ownerId) {
+        if (ownerId == null || typeof this.host.forOwner !== 'function') return this.host;
+        let scoped = null;
+        try { scoped = this.host.forOwner(ownerId); } catch (e) { this.log('WARN', `firma host'u kurulamadi (${ownerId}): ${e.message}`); }
+        return scoped ? { ...this.host, ...scoped } : this.host;
+    }
+
+    hostForKey(contextKey) { return this.scopedHost(this.ctxOwners[contextKey]); }
+
+    // Ayni nesnenin gorunumu: yalniz `host` farkli, geri kalan her sey (state, settings, lastError,
+    // test modu...) ortak nesnede kalir; atamalar ortak nesneye yazilir. Global kapsam yok, bu
+    // yuzden eszamanli status()/clearPending() baska firmanin host'unu gormez.
+    view(host) {
+        if (host === this.host) return this;
+        return new Proxy(this, {
+            get: (t, k, receiver) => (k === 'host' ? host : Reflect.get(t, k, receiver)),
+            set: (t, k, v) => Reflect.set(t, k, v, t),
+        });
+    }
+
+    // Yalniz baglam basina sonuc (genel lastResult eskisi gibi degismez).
+    rememberCtx(ctxKey, result) {
+        if (ctxKey) this.ctxResults[ctxKey] = result;
+        return result;
+    }
+
+    rememberResult(ctxKey, result) {
+        this.lastResult = result;
+        if (ctxKey) this.ctxResults[ctxKey] = result;
+        return result;
     }
 
     key(ctx) { return `F${ctx.firmaNo}D${ctx.donemNo}`; }
@@ -334,7 +388,38 @@ class Integration {
         } catch { /* sayaç kritik değil */ }
     }
 
-    queuedCount() { return this.queuedDocs().length; }
+    queuedCount(contextKey) { return this.queuedDocs(contextKey).length; }
+
+    // Bir firmanın sırası: bağlamı o firmaya ait faturalar (tick'te bağlam-sahip eşleşmesi kurulur);
+    // sahibi bilinmeyen eski kayıtlar ana sahibe sayılır (includeUnowned).
+    queuedCountForOwner(ownerId, includeUnowned = false) {
+        return this.queuedDocs().filter(d => {
+            const o = this.ctxOwners[d.contextKey];
+            return o === undefined ? includeUnowned : o === ownerId;
+        }).length;
+    }
+
+    // Firmalar ekranı: bu firmanın dizayn durumu (düz dosya yalnız tek firmada sayılır).
+    // Birden çok e-Fatura firmasında yalnız firmaya seçilmiş dosya (<tur>_F<firma>.xslt) ✓ sayılır:
+    // klasördeki herhangi bir VKN'li dosya her firmayı "hazır" gösterip yanıltmasın.
+    // opts.multi verilmezse işaretli firma sayısından hesaplanır.
+    designStatus(firmaNo, opts = {}) {
+        const multi = opts.multi != null ? !!opts.multi : this.contextCount() > 1;
+        if (!multi) {
+            const o = { firmaNo, allowPlain: true };
+            return {
+                invoice: renderer.hasAnyDesign(this.designsDir, 'efatura', o),
+                earchive: renderer.hasAnyDesign(this.designsDir, 'earsiv', o),
+            };
+        }
+        const tag = renderer.firmaTag(firmaNo);
+        const own = (base) => {
+            if (!tag) return false;
+            try { return fs.readdirSync(this.designsDir).some(f => f.toLowerCase() === `${base}_${tag}.xslt`.toLowerCase()); }
+            catch { return false; }
+        };
+        return { invoice: own('invoice'), earchive: own('earchive') };
+    }
 
     // "Birikmiş mesajları temizle": sıradaki faturalar silinir. Durum 'skipped' kalır;
     // 'queued' bırakılsa ya da kayıt silinse tam tarama aynı faturayı yeniden sıraya alırdı.
@@ -345,27 +430,44 @@ class Integration {
         for (const d of items) this.state.setDoc(d.key, { status: 'skipped', reason: 'bekleyen mesajlar elle temizlendi', clearedAt: at }, false);
         this.state.save();
         this.log('INFO', `sirada bekleyen ${items.length} fatura elle temizlendi`);
-        this.uiLog({ status: 'cleared', name: 'e-Fatura PDF', error: `Kuyruk elle temizlendi (${items.length} bekleyen fatura PDF'i silindi)` });
+        // Her firmanin gonderilenler listesine kendi sirasi icin yazilir.
+        const byKey = new Map();
+        for (const d of items) byKey.set(d.contextKey || '', (byKey.get(d.contextKey || '') || 0) + 1);
+        for (const [k, n] of byKey) {
+            this.view(this.hostForKey(k)).uiLog({ status: 'cleared', name: 'e-Fatura PDF', error: `Kuyruk elle temizlendi (${n} bekleyen fatura PDF'i silindi)` });
+        }
         return items.length;
     }
 
     // Gün sonu: pencere kapanınca o güne düşen ve gönderilemeyen PDF'ler silinir (belge
     // mesajıyla aynı kural — sıkıştırıp peş peşe göndermek tam da ban sebebi).
     expireQueued(now = Date.now()) {
-        const slow = this.host.slow;
-        if (!slow) return 0;
-        let deadline = null;
-        const expired = this.queuedDocs().filter(d => {
-            try { deadline = slow.deadline(d.queuedAt); } catch { deadline = null; }
-            return deadline != null && now >= deadline;
-        });
-        if (!expired.length) return 0;
-        const at = new Date(now).toISOString();
-        for (const d of expired) this.state.setDoc(d.key, { status: 'skipped', reason: 'gun sonu: gonderim saati bitti (yogun trafik modu)', clearedAt: at }, false);
-        this.state.save();
-        this.log('INFO', `yogun trafik modu: gun sonu, ${expired.length} fatura siradan silindi`);
-        this.uiLog({ status: 'cleared', name: 'e-Fatura PDF', error: `Gün sonu: gönderim saati bitti, sırada kalan ${expired.length} fatura PDF'i silindi (yoğun trafik modu)` });
-        return expired.length;
+        // Her belgenin son gonderim saati kendi firmasinin (baglaminin sahibinin) ortak hakkindan gelir.
+        const groups = new Map();
+        for (const d of this.queuedDocs()) {
+            const k = d.contextKey || '';
+            if (!groups.has(k)) groups.set(k, []);
+            groups.get(k).push(d);
+        }
+        let total = 0;
+        for (const [k, docs] of groups) {
+            const host = this.hostForKey(k);
+            const slow = host.slow;
+            if (!slow) continue;
+            const expired = docs.filter(d => {
+                let deadline = null;
+                try { deadline = slow.deadline(d.queuedAt); } catch { deadline = null; }
+                return deadline != null && now >= deadline;
+            });
+            if (!expired.length) continue;
+            const at = new Date(now).toISOString();
+            for (const d of expired) this.state.setDoc(d.key, { status: 'skipped', reason: 'gun sonu: gonderim saati bitti (yogun trafik modu)', clearedAt: at }, false);
+            this.state.save();
+            this.log('INFO', `yogun trafik modu: gun sonu, ${expired.length} fatura siradan silindi`);
+            this.view(host).uiLog({ status: 'cleared', name: 'e-Fatura PDF', error: `Gün sonu: gönderim saati bitti, sırada kalan ${expired.length} fatura PDF'i silindi (yoğun trafik modu)` });
+            total += expired.length;
+        }
+        return total;
     }
 
     // Yeni hazır faturaları gönderim yapmadan sıraya al; imleç ilerler.
@@ -469,9 +571,13 @@ class Integration {
         const gate = this.host.gate ? this.host.gate('watcher') : { ok: true };
         if (gate && gate.ok === false) return { paused: gate.reason || 'gonderim limiti', belgeNo: row.BELGENO };
 
-        if (!renderer.hasAnyDesign(this.designsDir, row.DOCUMENT_TYPE)) {
+        // Birden fazla e-Fatura firmasinda duz <tur>.xslt kullanilmaz; dizayn firma basina secilir.
+        const designOpts = { firmaNo: ctx.firmaNo, allowPlain: this.contextCount() <= 1 };
+        if (!renderer.hasAnyDesign(this.designsDir, row.DOCUMENT_TYPE, designOpts)) {
             const base = row.DOCUMENT_TYPE === 'earsiv' ? 'earchive' : 'invoice';
-            throw new Error(`dizayn yok, gonderilmedi: ${base}.xslt veya ${base}_<VKN>.xslt dizaynlar klasorune konmali`);
+            throw new Error(designOpts.allowPlain
+                ? `dizayn yok, gonderilmedi: ${base}.xslt veya ${base}_<VKN>.xslt dizaynlar klasorune konmali`
+                : `dizayn yok, gonderilmedi: ${renderer.firmaTag(ctx.firmaNo)} firmasi icin ${base} dizayni secilmemis (Firmalar ekranindan Dizayn sec)`);
         }
 
         const consoleDir = exporter.findConsoleDir(this.settings.consoleDir);
@@ -493,6 +599,8 @@ class Integration {
                 designsDir: this.designsDir,
                 documentType: row.DOCUMENT_TYPE,
                 invoiceVkn: this.settings.invoiceVkn,
+                firmaNo: ctx.firmaNo,
+                allowPlain: designOpts.allowPlain,
                 xml: exported.xml,
                 xmlPath: exported.xmlPath,
                 htmlPath,
@@ -723,6 +831,91 @@ class Integration {
         return results;
     }
 
+    // Bir firmanin (baglamin) taramasi. `this.host` bu firmanin host'udur (bkz. view()).
+    async tickContext(pool, raw, ownerId, enabledAt) {
+        const ctx = await this.currentContext(pool, raw);
+        if (!ctx) return { skipped: 'firma secilmemis' };
+        const ctxKey = this.key(ctx);
+        if (ownerId != null) this.ctxOwners[ctxKey] = ownerId;
+        let stateCtx = this.state.context(ctxKey);
+        // Baslangic, tusun ACILDIGI an alinir: kapaliyken (ya da eski surumde) kesilen
+        // faturalar acildiktan sonra toplu gitmesin.
+        const staleBaseline = stateCtx && enabledAt
+            && !(Date.parse(stateCtx.initializedAt) >= Date.parse(enabledAt));
+        if (!stateCtx || staleBaseline) {
+            const max = await db.maxInvoiceInd(pool, ctx);
+            this.state.init(ctxKey, max);
+            this.log('INFO', `${ctxKey} gonderim acildi: mevcut faturalar atlandi, baslangic IND=${max}`);
+            return this.rememberCtx(ctxKey, { initialized: true, context: ctxKey, baselineMax: max });
+        }
+
+        const wa = this.host.waStatus && this.host.waStatus();
+        if (!wa || !wa.ready) return this.rememberCtx(ctxKey, { skipped: 'WhatsApp hazir degil', context: ctxKey });
+
+        // Yoğun trafik modu: yeni faturalar yalnız sıraya girer; bu turda en çok BİR PDF
+        // (önce iptal/güncelleme, yoksa sıradaki fatura) ortak gönderim hakkıyla gider.
+        const slow = this.slowActive();
+        let queuedNow = 0;
+        if (slow) queuedNow = await this.enqueueNew(pool, ctx, ctxKey, stateCtx);
+
+        const changed = await this.reconcileSent(pool, ctx);
+        if (changed.some(x => x && (x.cancelled || x.updated || x.error || x.paused))) {
+            return this.rememberResult(ctxKey, { context: ctxKey, processed: changed.length, changes: changed });
+        }
+
+        if (slow) {
+            const drained = await this.drainQueued(pool, ctx, { slow: true });
+            return this.rememberResult(ctxKey, { context: ctxKey, slow: true, queuedNow, queue: this.queuedCount(ctxKey), ...drained });
+        }
+        // Mod sıra doluyken kapatıldıysa kalan faturalar normal hızla boşaltılır.
+        const flushed = await this.drainQueued(pool, ctx, { slow: false });
+        if (flushed.processed) {
+            return this.rememberResult(ctxKey, { context: ctxKey, processed: flushed.processed, results: flushed.results });
+        }
+
+        let rows = await db.readyDocuments(pool, ctx, { afterInd: stateCtx.scanAfter, limit: 50 });
+        if (!rows.length && stateCtx.scanAfter !== stateCtx.baselineMax) {
+            this.state.scanAfter(ctxKey, stateCtx.baselineMax); // gec tamamlanan hareketleri yeniden tara
+            stateCtx = this.state.context(ctxKey);
+            rows = await db.readyDocuments(pool, ctx, { afterInd: stateCtx.scanAfter, limit: 50 });
+        }
+        if (!rows.length) return this.rememberCtx(ctxKey, { processed: 0, context: ctxKey });
+
+        // Yoğun trafik modunun otomatik açılışı: bu turdaki faturalar sayılır. Eşik aşılıp mod
+        // açıldıysa PDF'ler anında gitmez, sıraya alınıp ortak hakla tek tek gider.
+        for (const row of rows) this.noteDemand(ctx, row);
+        if (this.slowActive()) {
+            const queuedNow = await this.enqueueNew(pool, ctx, ctxKey, stateCtx);
+            const drained = await this.drainQueued(pool, ctx, { slow: true });
+            return this.rememberResult(ctxKey, { context: ctxKey, slow: true, queuedNow, queue: this.queuedCount(ctxKey), ...drained });
+        }
+
+        // Imlec yalniz gercekten ele alinan satira kadar ilerler. Tur batch
+        // sinirinda ya da kota kapisinda kesilirse kalan satirlar bir sonraki
+        // turda kaldigi yerden gelir. Hata alan belge imleci gecer; yeniden
+        // deneme, satir kalmadiginda yapilan tam tarama turunda olur.
+        const results = [];
+        this.lastError = null;
+        let cursor = Number(stateCtx.scanAfter) || 0;
+        for (const row of rows) {
+            if (results.filter(x => x.sent).length >= Number(this.settings.batchLimit || 5)) break;
+            try {
+                const result = await this.processOne(ctx, row);
+                results.push(result);
+                if (result.paused) break;
+                cursor = Number(row.IND);
+            } catch (e) {
+                // Ayni hata her taramada tekrarlanir (ornegin dizayn yok); log bir kez yazilsin.
+                this.recordFailure(this.documentKey(ctx, row), row, e);
+                results.push({ belgeNo: row.BELGENO, error: e.message });
+                cursor = Number(row.IND);
+                break;
+            }
+        }
+        if (cursor > Number(stateCtx.scanAfter)) this.state.scanAfter(ctxKey, cursor);
+        return this.rememberResult(ctxKey, { context: ctxKey, processed: results.length, results });
+    }
+
     async tick() {
         if (this.running) return { skipped: 'onceki tarama suruyor' };
         const { enabled, enabledAt } = this.enabledInfo();
@@ -730,99 +923,39 @@ class Integration {
         this.running = true;
         this.lastRun = new Date().toISOString();
         try {
+            const contexts = this.listContexts();
             // Yoğun trafik: gün sonu temizliği veritabanı/WhatsApp hazır olmasa da yapılır.
-            if (this.slowActive()) this.expireQueued();
+            if (this.slowActive() || contexts.some(c => this.view(this.scopedHost(c.ownerId)).slowActive())) this.expireQueued();
             const pool = this.host.getPool && this.host.getPool();
             if (!pool || !pool.connected) return { skipped: 'veritabani bagli degil' };
-            const ctx = await this.currentContext(pool);
-            if (!ctx) return { skipped: 'firma secilmemis' };
-            const ctxKey = this.key(ctx);
-            let stateCtx = this.state.context(ctxKey);
-            // Baslangic, tusun ACILDIGI an alinir: kapaliyken (ya da eski surumde) kesilen
-            // faturalar acildiktan sonra toplu gitmesin.
-            const staleBaseline = stateCtx && enabledAt
-                && !(Date.parse(stateCtx.initializedAt) >= Date.parse(enabledAt));
-            if (!stateCtx || staleBaseline) {
-                const max = await db.maxInvoiceInd(pool, ctx);
-                this.state.init(ctxKey, max);
-                this.log('INFO', `${ctxKey} gonderim acildi: mevcut faturalar atlandi, baslangic IND=${max}`);
-                return { initialized: true, context: ctxKey, baselineMax: max };
-            }
-
-            const wa = this.host.waStatus && this.host.waStatus();
-            if (!wa || !wa.ready) return { skipped: 'WhatsApp hazir degil', context: ctxKey };
-
-            // Yoğun trafik modu: yeni faturalar yalnız sıraya girer; bu turda en çok BİR PDF
-            // (önce iptal/güncelleme, yoksa sıradaki fatura) ortak gönderim hakkıyla gider.
-            const slow = this.slowActive();
-            let queuedNow = 0;
-            if (slow) queuedNow = await this.enqueueNew(pool, ctx, ctxKey, stateCtx);
-
-            const changed = await this.reconcileSent(pool, ctx);
-            if (changed.some(x => x && (x.cancelled || x.updated || x.error || x.paused))) {
-                this.lastResult = { context: ctxKey, processed: changed.length, changes: changed };
-                return this.lastResult;
-            }
-
-            if (slow) {
-                const drained = await this.drainQueued(pool, ctx, { slow: true });
-                this.lastResult = { context: ctxKey, slow: true, queuedNow, queue: this.queuedCount(), ...drained };
-                return this.lastResult;
-            }
-            // Mod sıra doluyken kapatıldıysa kalan faturalar normal hızla boşaltılır.
-            const flushed = await this.drainQueued(pool, ctx, { slow: false });
-            if (flushed.processed) {
-                this.lastResult = { context: ctxKey, processed: flushed.processed, results: flushed.results };
-                return this.lastResult;
-            }
-
-            let rows = await db.readyDocuments(pool, ctx, { afterInd: stateCtx.scanAfter, limit: 50 });
-            if (!rows.length && stateCtx.scanAfter !== stateCtx.baselineMax) {
-                this.state.scanAfter(ctxKey, stateCtx.baselineMax); // gec tamamlanan hareketleri yeniden tara
-                stateCtx = this.state.context(ctxKey);
-                rows = await db.readyDocuments(pool, ctx, { afterInd: stateCtx.scanAfter, limit: 50 });
-            }
-            if (!rows.length) return { processed: 0, context: ctxKey };
-
-            // Yoğun trafik modunun otomatik açılışı: bu turdaki faturalar sayılır. Eşik aşılıp mod
-            // açıldıysa PDF'ler anında gitmez, sıraya alınıp ortak hakla tek tek gider.
-            for (const row of rows) this.noteDemand(ctx, row);
-            if (this.slowActive()) {
-                const queuedNow = await this.enqueueNew(pool, ctx, ctxKey, stateCtx);
-                const drained = await this.drainQueued(pool, ctx, { slow: true });
-                this.lastResult = { context: ctxKey, slow: true, queuedNow, queue: this.queuedCount(), ...drained };
-                return this.lastResult;
-            }
-
-            // Imlec yalniz gercekten ele alinan satira kadar ilerler. Tur batch
-            // sinirinda ya da kota kapisinda kesilirse kalan satirlar bir sonraki
-            // turda kaldigi yerden gelir. Hata alan belge imleci gecer; yeniden
-            // deneme, satir kalmadiginda yapilan tam tarama turunda olur.
-            const results = [];
-            this.lastError = null;
-            let cursor = Number(stateCtx.scanAfter) || 0;
-            for (const row of rows) {
-                if (results.filter(x => x.sent).length >= Number(this.settings.batchLimit || 5)) break;
+            if (!contexts.length) return { skipped: 'firma secilmemis' };
+            // Tek baglam: eski davranis birebir (hata ayni sekilde disari atilir).
+            if (contexts.length === 1) {
+                const c = contexts[0];
                 try {
-                    const result = await this.processOne(ctx, row);
-                    results.push(result);
-                    if (result.paused) break;
-                    cursor = Number(row.IND);
+                    return await this.view(this.scopedHost(c.ownerId)).tickContext(pool, c.raw, c.ownerId, enabledAt);
                 } catch (e) {
-                    // Ayni hata her taramada tekrarlanir (ornegin dizayn yok); log bir kez yazilsin.
-                    this.recordFailure(this.documentKey(ctx, row), row, e);
-                    results.push({ belgeNo: row.BELGENO, error: e.message });
-                    cursor = Number(row.IND);
-                    break;
+                    this.lastError = e.message;
+                    this.log('ERROR', `tarama hatasi: ${e.message}`);
+                    throw e;
                 }
             }
-            if (cursor > Number(stateCtx.scanAfter)) this.state.scanAfter(ctxKey, cursor);
-            this.lastResult = { context: ctxKey, processed: results.length, results };
+            // Cok firma: sirayla; biri hata verirse digerleri yine calisir.
+            const results = [];
+            for (const c of contexts) {
+                try {
+                    const r = await this.view(this.scopedHost(c.ownerId)).tickContext(pool, c.raw, c.ownerId, enabledAt);
+                    results.push({ ownerId: c.ownerId, ...r });
+                } catch (e) {
+                    this.lastError = e.message;
+                    this.log('ERROR', `tarama hatasi (firma ${(c.raw && c.raw.firmaNo) || c.ownerId}): ${e.message}`);
+                    const key = c.raw && c.raw.firmaNo != null ? `F${c.raw.firmaNo}` : String(c.ownerId);
+                    results.push({ ownerId: c.ownerId, context: key, error: e.message });
+                    this.ctxResults[`owner:${c.ownerId}`] = { context: key, error: e.message };
+                }
+            }
+            this.lastResult = { multi: true, contexts: results, processed: results.reduce((n, r) => n + (Number(r.processed) || 0), 0) };
             return this.lastResult;
-        } catch (e) {
-            this.lastError = e.message;
-            this.log('ERROR', `tarama hatasi: ${e.message}`);
-            throw e;
         } finally {
             this.running = false;
         }
@@ -837,8 +970,8 @@ class Integration {
     }
 
     // Ayarlar ekrani: kullanicinin sectigi XSLT'yi dogru adla dizaynlar klasorune yazar.
-    saveDesign(kind, buf, originalName) {
-        const names = designStore.saveDesign(this.designsDir, kind, buf, originalName);
+    saveDesign(kind, buf, originalName, opts) {
+        const names = designStore.saveDesign(this.designsDir, kind, buf, originalName, opts);
         this.log('INFO', `dizayn kaydedildi: ${names.join(', ')} (${buf.length} bayt)`);
         return names;
     }
@@ -886,8 +1019,31 @@ class Integration {
         try { designs = fs.readdirSync(this.designsDir).filter(f => /\.xslt$/i.test(f)); } catch { /* klasor yok */ }
         let consoleFound = false;
         try { exporter.findConsoleDir(this.settings.consoleDir); consoleFound = true; } catch { /* bulunamadi */ }
+        // Cok firma: her e-Fatura firmasi icin kuyruk, dizayn durumu ve son sonuc.
+        const multi = this.contextCount() > 1;
+        const contexts = [];
+        try {
+            for (const c of this.listContexts()) {
+                const raw = c.raw || {};
+                const firmaNo = raw.firmaNo == null ? null : String(raw.firmaNo);
+                const donemNo = raw.donemNo == null ? null : String(raw.donemNo);
+                // Baglam anahtari tick'te donem cozulunce bilinir; once sahipten, yoksa ham degerden.
+                let contextKey = Object.keys(this.ctxOwners).find(k => this.ctxOwners[k] === c.ownerId && c.ownerId != null
+                    && (firmaNo == null || k.startsWith(`F${renderer.firmaTag(firmaNo).slice(1)}D`)));
+                if (!contextKey && firmaNo != null && donemNo != null) {
+                    try { contextKey = this.key({ firmaNo: db.code(firmaNo, 'firma'), donemNo: db.code(donemNo, 'donem') }); } catch { /* gecersiz */ }
+                }
+                contexts.push({
+                    ownerId: c.ownerId, firmaNo, donemNo, contextKey: contextKey || null,
+                    queued: contextKey ? this.queuedCount(contextKey) : 0,
+                    designReady: this.designStatus(firmaNo, { multi }),
+                    lastResult: (contextKey && this.ctxResults[contextKey]) || this.ctxResults[`owner:${c.ownerId}`] || null,
+                });
+            }
+        } catch { /* durum ekrani kritik degil */ }
         return {
             ...this.enabledInfo(),
+            contexts,
             designs,
             designReady: {
                 invoice: renderer.hasAnyDesign(this.designsDir, 'efatura'),
