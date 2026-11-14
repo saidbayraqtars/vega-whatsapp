@@ -35,7 +35,9 @@ const HOURLY_CAP = 40;
 // 2026-10): 1 Eki'de 87 kişiye 25 sn arayla 90 borç hatırlatması → 9 Eki'de 403.
 // Kanal-başı günlük tavan 200 olduğu için hiçbir sınır devreye girmemişti.
 // Kalan cariler sonraki günlere kalır (reminders kaldığı yerden sürer).
-const CHANNEL_LIMITS = { reminder: { daily: 25, hourly: 10 } };
+// 'shopstar-overdue' = ShopStar geciken taksit hatırlatması (aynı risk profili, aynı tavan).
+// Canlı vaka 2026-11-13: bu kanal sınırsızdı, 2 saatte 86 borç hatırlatması → hesap kısıtı.
+const CHANNEL_LIMITS = { reminder: { daily: 25, hourly: 10 }, 'shopstar-overdue': { daily: 25, hourly: 10 } };
 
 // Aynı bilgisayardaki bir numara 403 yediyse diğer numaralar da bu süre boyunca
 // taze numara gibi (ısınma 1. gün tavanı) davranır. WhatsApp hesapları cihaz/IP
@@ -432,11 +434,26 @@ function noteRestricted(accountId, untilMs) {
 // WhatsApp flaglediği numarayı bağlamaya ve mesaj iletmeye devam ederken arka planda
 // hesabı incelemeye alabiliyor (canlı vaka için yukarıdaki nota bak). O yüzden burada
 // YALNIZ ağ fırtınası soğuması kalkar; 403/401 soğuması (sticky) süresini doldurur.
+// Cihaz eki: "905xxxxxxxxx:35@s.whatsapp.net" → "35" (yoksa null).
+const deviceOf = (id) => {
+    const m = /^[^:@]+:(\d+)(?:@|$)/.exec(String(id || ''));
+    return m ? m[1] : null;
+};
+
 function noteOpen(accountId) {
     if (!STATE_PATH) return null;
     const key = rememberAccount(accountId);
     if (key === 'unknown') return null;
     const { acc } = touch(key);
+    // Yeni cihaz bağlama (QR ile yeniden eşleşme) WhatsApp'ın en sıkı izlediği sinyaldir:
+    // taze numara gibi davran, warm-up baştan başlasın. İlk kayıt (alan yok = güncelleme
+    // sonrası ilk açılış) sıfırlamaz; yalnız GERÇEK değişim sıfırlar. Canlı vaka
+    // 2026-11-13: cihaz :34→:35 olunca 2 saatte 98 mesaj tam tavanla gitti, hesap kapandı.
+    const dev = deviceOf(accountId);
+    if (dev) {
+        if (acc.lastDevice && acc.lastDevice !== dev) acc.firstActiveDate = dayKey();
+        acc.lastDevice = dev;
+    }
     acc.closes = [];
     // Başarılı açılış = önceki çakışma gerçekten iyi huyluydu (creds hâlâ geçerli).
     // Sayaç sıfırlanır ki normal WA Web kullanımı zamanla eşiği doldurmasın.
@@ -569,4 +586,4 @@ function snapshot(accountId, userDailyCap) {
     };
 }
 
-module.exports = { configure, setBypass, gate, recordSent, acknowledgeWarn, noteDisconnect, noteOpen, noteSessionRevoked, noteRestricted, clearCooldown, snapshot, applySpintax, getLimits, setLimits, getSendWindow, setSendWindow, inQuietHours, quietReason, WARMUP_RAMP, HOURLY_CAP, CHANNEL_LIMITS, MACHINE_CAUTION_MS };
+module.exports = { configure, setBypass, gate, recordSent, acknowledgeWarn, noteDisconnect, noteOpen, deviceOf, noteSessionRevoked, noteRestricted, clearCooldown, snapshot, applySpintax, getLimits, setLimits, getSendWindow, setSendWindow, inQuietHours, quietReason, WARMUP_RAMP, HOURLY_CAP, CHANNEL_LIMITS, MACHINE_CAUTION_MS };

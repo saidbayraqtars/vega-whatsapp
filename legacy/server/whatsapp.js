@@ -67,6 +67,14 @@ const saveCachedVersion = (version) => {
     catch { /* yok say */ }
 };
 
+// Ağ/taşıma hatası mı? (internet kopması, DNS, sertifika/proxy müdahalesi…) Bunlar
+// oturumun bozuk olduğunu göstermez; auth ASLA silinmez, normal geri çekilmeyle
+// yeniden bağlanılır. Baileys bu hataları da 500 (badSession) koduyla bildirir.
+const TRANSPORT_ERR_RE = /WebSocket Error|ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN|certificate|socket hang up/i;
+const isTransportError = (msg) => TRANSPORT_ERR_RE.test(String(msg || ''));
+// Üst üste 2. gerçek badSession'da oturum silinir (bkz. close işleyicisi).
+const shouldWipeBadSession = (isBadSession, fails) => !!isBadSession && fails >= 2;
+
 // ─── WhatsApp motoru (Baileys sürümü) ────────────────────────────────────────
 // 'v6' = @whiskeysockets/baileys 6.7 (varsayılan). 'v7' = Baileys 7 (npm takma adı
 // baileys7). Gizli numara (LID) düzenine geçmiş hesaplarda 6.7 mesajı eski tip
@@ -594,7 +602,13 @@ function createSession({ id, authDir, label = '' }) {
                     // badSession (500) çoğu zaman geçici senkron hatası; ilk gelişte
                     // oturumu SİLMEDEN diskten yeniden bağlan, ÜST ÜSTE 2. kez gelirse
                     // gerçekten bozuk say ve auth'u sil (yeni QR). open olunca sıfırlanır.
-                    const isBadSession = statusCode === DisconnectReason.badSession;
+                    // AMA ağ/taşıma hatası (internet kesildi: "WebSocket Error (self signed
+                    // certificate)", ENOTFOUND…) Baileys'te de 500 gelir; bu gerçek bozuk
+                    // oturum DEĞİLDİR. Canlı vaka 2026-11-02..13: günlük internet kopmasında
+                    // iki ardışık 500 oturumu sildi → QR → her seferinde yeni cihaz (:28→:35).
+                    // Ağ hatası sayaca eklenmez, sayacı da sıfırlar; sıradan yeniden bağlanır.
+                    const transport = isTransportError(errMsg);
+                    const isBadSession = statusCode === DisconnectReason.badSession && !transport;
                     if (isBadSession) badSessionFails++;
                     else badSessionFails = 0; // araya başka kod girerse "üst üste" sıfırlanır
                     // 403 = hesap kısıtlı: oturumu SİLME (yeni QR = yeni cihaz slotu) ve
@@ -612,7 +626,7 @@ function createSession({ id, authDir, label = '' }) {
                     const shouldWipe = !conflict && (
                         statusCode === DisconnectReason.loggedOut ||
                         statusCode === 401 ||
-                        (isBadSession && badSessionFails >= 2));
+                        shouldWipeBadSession(isBadSession, badSessionFails));
 
                     if (shouldWipe) {
                         wipeAuth();
@@ -874,4 +888,4 @@ function createSession({ id, authDir, label = '' }) {
     };
 }
 
-module.exports = { createSession, toJid, baseDir, DATA_DIR, setEngine, getEngine, ENGINES, prepareAuthForEngine };
+module.exports = { isTransportError, shouldWipeBadSession, createSession, toJid, baseDir, DATA_DIR, setEngine, getEngine, ENGINES, prepareAuthForEngine };

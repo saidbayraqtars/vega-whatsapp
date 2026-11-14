@@ -52,7 +52,13 @@ const { normalizePhone, isLikelyValid } = require('./phone');
 
 let deps = null;
 const CHANNEL = 'shopstar';
-const gateSend = () => (deps.gate ? deps.gate(CHANNEL) : antiban.gate(deps.waStatus().me, null, CHANNEL));
+// Geciken taksit (borç) hatırlatması AYRI kanaldır: istenmeden/toplu/borç içeriğiyle
+// gider, WhatsApp'ın spam profiline en çok uyan türdür. antiban.CHANNEL_LIMITS bu kanala
+// 'reminder' ile aynı tavanı (25/gün, 10/saat) uygular. Tahsilat makbuzu 'shopstar'da kalır.
+// Canlı vaka (2026-11-13): yeni cihaz bağlandıktan hemen sonra 86 borç hatırlatması
+// 2 saatte gitti, hesap kısıtlandı.
+const OVERDUE_CHANNEL = 'shopstar-overdue';
+const gateSend = (channel = CHANNEL) => (deps.gate ? deps.gate(channel) : antiban.gate(deps.waStatus().me, null, channel));
 // Yoğun trafik modu (Belge Mesajları > Diğer ayarlar): ShopStar bildirimleri de watcher'daki ORTAK
 // gönderim hakkıyla gider (belge mesajı + e-Fatura PDF + ShopStar tek saat). deps.slow verilmezse
 // ya da mod kapalıysa eski davranış. Elle gönderimler (manual) kullanıcı kararıdır, hakka takılmaz.
@@ -361,10 +367,10 @@ async function resolveContacts(ids) {
 // Hedef numaraların hepsine sırayla gönderir. En az biri giderse başarılı sayılır
 // (defter işaretlenir; tek numara hatası müşteriye ikinci turda mükerrer mesaj açmasın).
 // { ok, phones:[gidenler], error? } | { ok:false, status, error, transient }
-async function sendText(contact, text) {
+async function sendText(contact, text, channel = CHANNEL) {
     const phones = targetPhones(contact);
     const sent = [], errors = [];
-    let transient = false;
+    let transient = false, capped = false;
     for (const phone of phones) {
         if (sent.length || errors.length) await sleep(rand(2000, 5000));
         if (config.verifyOnWhatsApp !== false) {
@@ -375,12 +381,14 @@ async function sendText(contact, text) {
                 continue;
             }
         }
-        const res = await deps.waSend(phone, text, null, { simulateTyping: true, typingMs: rand(1200, 2400), channel: CHANNEL });
+        const res = await deps.waSend(phone, text, null, { simulateTyping: true, typingMs: rand(1200, 2400), channel });
         if (res.success) sent.push(phone);
-        else { transient = true; errors.push(`${phone}: ${res.error || 'Gönderilemedi'}`); }
+        else { transient = true; if (res.capped) capped = true; errors.push(`${phone}: ${res.error || 'Gönderilemedi'}`); }
     }
     if (sent.length) return { ok: true, phones: sent, error: errors.length ? errors.join(' • ') : undefined };
     const error = phones.length > 1 ? errors.join(' • ') : (errors[0] || 'Gönderilemedi').replace(/^[^:]+: /, '');
+    // capped = anti-ban tavanı reddetti: müşteri hatalı DEĞİL, sonra tekrar denenmeli.
+    if (capped) return { ok: false, status: 'failed', error, transient: true, capped: true };
     return transient
         ? { ok: false, status: 'failed', error, transient: true }
         : { ok: false, status: 'notOnWhatsApp', error };
@@ -662,7 +670,7 @@ async function runOverdue({ manual = false } = {}) {
     for (const c of cands) {
         if (!deps.waStatus().ready) { interrupted = true; stopReason = 'WhatsApp bağlı değil'; break; }
         if (!manual && antiban.inQuietHours()) { interrupted = true; stopReason = antiban.quietReason(); break; }
-        const g = gateSend();
+        const g = gateSend(OVERDUE_CHANNEL);
         if (!g.ok) { interrupted = true; stopReason = g.reason; break; }
 
         const contact = contacts.get(c.ind) || { missing: true };
@@ -681,7 +689,7 @@ async function runOverdue({ manual = false } = {}) {
         const pv = planVars(c.plan);
         const logBase = { kind: 'overdue', ind: c.ind, name: contact.name, firma: contact.firma, kod: contact.kod, phone: contact.phone || '', geciken: pv.gecikenTutar, gecikmeGun: pv.gecikmeGun, kalan: pv.kalan };
         let res = null;
-        try { res = await sendText(contact, text); }
+        try { res = await sendText(contact, text, OVERDUE_CHANNEL); }
         finally { if (slot) slot.release(!!(res && (res.ok || res.transient))); }
         const nowIso = new Date().toISOString();
         if (res.ok) {
@@ -690,6 +698,9 @@ async function runOverdue({ manual = false } = {}) {
             delete state.overdueTried[custKey(c.ind)];
             pushLog({ ...logBase, phone: res.phones.join(', '), status: 'sent', message: text, error: res.error });
         } else {
+            // Tavan doldu (gate ile gönderim arası yarış): müşteriyi "denendi" işaretleme,
+            // sonraki saat/gün kaldığı yerden sürsün.
+            if (res.capped) { interrupted = true; stopReason = res.error; break; }
             skipped++;
             if (res.transient && !deps.waStatus().ready) { interrupted = true; stopReason = 'WhatsApp bağlantısı koptu'; break; }
             // Kalıcı sorun (WA yok / gönderim hatası) → otomatik tekrar deneme; önizlemeden elle gönderilebilir.
@@ -905,7 +916,7 @@ async function sendOverdueOne(ind) {
     const block = recipientBlock(contact);
     if (block) return { success: false, message: block };
     const text = overdueText({ ind: indNum, plan }, contact, await getBizFirma());
-    const res = await sendText(contact, text);
+    const res = await sendText(contact, text, OVERDUE_CHANNEL);
     const pv = planVars(plan);
     const logBase = { kind: 'overdue', ind: indNum, name: contact.name, firma: contact.firma, kod: contact.kod, phone: contact.phone, geciken: pv.gecikenTutar, gecikmeGun: pv.gecikmeGun, kalan: pv.kalan, manual: true };
     if (res.ok) {

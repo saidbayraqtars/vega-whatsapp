@@ -3771,7 +3771,7 @@ function configureEngineSet(set, profile) {
         // (belge + e-Fatura PDF + ShopStar kanalları). stats.js hat başına değil genel tutulur;
         // çok firmada hangi firmaya ait olduğu bilinemez → yalnız tek firmalı kurulumda tohumlanır.
         historicDemand: (n) => {
-            try { return profiles.isMulti() ? {} : stats.channelDays(n, ['belge', 'watcher', 'shopstar']); }
+            try { return profiles.isMulti() ? {} : stats.channelDays(n, ['belge', 'watcher', 'shopstar', 'shopstar-overdue']); }
             catch { return {}; }
         },
         // Yoğun trafik modunda aralık hesabı bu firmanın TÜM sıralarını görsün: belge kuyruğu +
