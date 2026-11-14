@@ -149,6 +149,10 @@ async function waitForXml(dirs, before, startedAt, timeoutMs, expectedBelgeNo, e
     const exited = !!proc.exitedAt;
     const parts = [];
     parts.push(seen.length ? `uretilen dosyalar: ${seen.join(', ')}` : `yeni xml dosyasi olusmadi (bakilan: ${[].concat(dirs).join(', ')})`);
+    if (typeof proc.output === 'function') {
+        const out = String(proc.output() || '').replace(/[ \t\r\n]+/g, ' ').trim();
+        if (out) parts.push(`konsol ciktisi: ${out.length > 300 ? out.slice(0, 300) + '...' : out}`);
+    }
     if (info.consoleDir) {
         const tail = vegaLogTail(info.consoleDir, startedAt, 6);
         if (tail) parts.push(`Vega log sonu: ${tail}`);
@@ -276,10 +280,15 @@ async function runDirect({ consoleDir, ind, expectedBelgeNo, expectedUuid, timeo
     fs.mkdirSync(tempDir, { recursive: true });
     const dirs = searchDirs(consoleDir);
     const before = listXmlFiles(dirs), startedAt = Date.now();
-    const proc = { exitedAt: null, exitCode: null };
+    let buf = '';
+    const proc = { exitedAt: null, exitCode: null, output: () => buf };
     const child = spawn(path.join(consoleDir, EXE), [String(ind), 'einvoice'], {
-        cwd: consoleDir, windowsHide: true, stdio: 'ignore',
+        cwd: consoleDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     });
+    // Pipe tuketilmeli ki konsol bloklanmasin; teshis icin ilk ~4000 karakter tutulur.
+    const collect = chunk => { if (buf.length < 4000) buf += chunk.toString('utf8'); };
+    if (child.stdout) child.stdout.on('data', collect);
+    if (child.stderr) child.stderr.on('data', collect);
     child.once('exit', code => { proc.exitedAt = Date.now(); proc.exitCode = code; });
     const processError = new Promise((_, reject) => child.once('error', e => reject(new Error(
         e.code === 'EACCES'

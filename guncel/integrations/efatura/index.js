@@ -71,6 +71,11 @@ function caption(template, row, contact) {
 const FP_VERSION = 2;
 // Vega konsolu UBL uretemediginde yeniden deneme araliklari (dakika); bkz. recordFailure.
 const RETRY_MINUTES = [2, 10, 30];
+function invoiceTypeNote(row) {
+    const v = [row && row.EFATURATIPI, row && row.EFATURAKODU].filter(x => x != null && String(x).trim() !== '').map(x => String(x).trim());
+    return v.length ? ` (fatura tipi: ${v.join('/')})` : '';
+}
+
 function fingerprint(row) {
     const values = [
         row.BELGENO, row.TARIH instanceof Date ? row.TARIH.toISOString() : row.TARIH,
@@ -209,7 +214,10 @@ class Integration {
         const previous = this.state.doc(itemKey) || {};
         const attempts = Number(previous.attempts || 0) + 1;
         const exportFail = !!(e && e.exportFailure);
-        const shown = (e && e.userMessage) || e.message;
+        let shown = (e && e.userMessage) || e.message;
+        // Konsol hatasinda fatura tipi teshis icin eklenir (bilinmiyorsa eklenmez).
+        const typeNote = exportFail ? invoiceTypeNote(row) : '';
+        if (typeNote) shown += typeNote;
         const patch = { status: 'error', attempts, lastError: e.message, lastUserError: shown };
         let gaveUp = false, note = '';
         if (exportFail) {
@@ -225,7 +233,7 @@ class Integration {
         }
         this.state.setDoc(itemKey, patch);
         this.lastError = shown;
-        if (exportFail || previous.lastError !== e.message) this.log('ERROR', `${row.BELGENO} islenemedi: ${e.message}${note}`);
+        if (exportFail || previous.lastError !== e.message) this.log('ERROR', `${row.BELGENO} islenemedi: ${e.message}${typeNote}${note}`);
         if (gaveUp || previous.lastUserError !== shown) {
             this.uiLog({
                 status: 'failed', name: 'e-Fatura PDF', evrak: row.BELGENO,

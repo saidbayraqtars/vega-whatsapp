@@ -49,6 +49,14 @@ async function assertTables(pool, firma, donem) {
     const found = new Set(rs.recordset.map(r => r.name));
     if (!found.has(n.header)) throw new Error(`${n.header} bulunamadi`);
     if (!found.has(n.lines)) throw new Error(`${n.lines} bulunamadi`);
+    // EFATURATIPI/EFATURAKODU eski Vega surumlerinde olmayabilir; varsa secilir (yalniz hata teshisi icin).
+    n.typeCols = '';
+    try {
+        const cr = await pool.request().input('header', n.header)
+            .query(`SELECT name FROM sys.columns WHERE object_id=OBJECT_ID(@header) AND name IN ('EFATURATIPI','EFATURAKODU')`);
+        const have = new Set((cr.recordset || []).map(r => r.name));
+        n.typeCols = ['EFATURATIPI', 'EFATURAKODU'].filter(c => have.has(c)).map(c => `b.${c},`).join(' ');
+    } catch { /* kolon kontrolu kritik degil */ }
     return n;
 }
 
@@ -64,7 +72,7 @@ const snapshotSelect = n => `
     SELECT
         b.IND, b.BELGENO, b.TARIH, b.TUTAR, b.PARABIRIMI,
         b.FIRMANO AS CARIIND, b.EFATURA, b.EFATURAUUID,
-        b.BELGETIPI, b.IPTAL, b.IADE, b.LADATE,
+        b.BELGETIPI, b.IPTAL, b.IADE, b.LADATE, ${n.typeCols || ''}
         ISNULL(l.LINE_COUNT,0) AS LINE_COUNT,
         ISNULL(l.LINE_CHECKSUM,0) AS LINE_CHECKSUM,
         CASE WHEN ISNULL(b.EFATURA,0)=1 THEN 'efatura' ELSE 'earsiv' END AS DOCUMENT_TYPE

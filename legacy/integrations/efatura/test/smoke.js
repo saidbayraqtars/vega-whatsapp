@@ -265,6 +265,20 @@ async function main() {
             assert.equal(exporter.matchesInvoiceStrict(blank, 'X', wantUuid), true);
             assert.equal(exporter.matchesInvoiceStrict(blank, 'X', '11111111-0000-0000-0000-000000000001'), false);
 
+            // runDirect: konsolun stdout/stderr ciktisi hataya "konsol ciktisi" olarak eklenir.
+            // Sahte konsol: node.exe kopyasi; cwd'deki "8752" dosyasi betik olarak calisir.
+            {
+                const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vega-fake-console-'));
+                try {
+                    fs.copyFileSync(process.execPath, path.join(fakeDir, exporter.EXE));
+                    fs.writeFileSync(path.join(fakeDir, '8752'), `console.log("Belge ERP'de acik!");`);
+                    await assert.rejects(
+                        exporter.exportInvoice({ ind: 8752, expectedBelgeNo: want, expectedUuid: '', consoleDir: fakeDir, taskName: 'VegaEfaturaOlmayanGorev', timeoutMs: 30000 }),
+                        e => e instanceof exporter.ExportError && e.kind === 'no-xml'
+                            && e.message.includes("konsol ciktisi: Belge ERP'de acik!"), 'konsol ciktisi hata mesajinda olmali');
+                } finally { try { fs.rmSync(fakeDir, { recursive: true, force: true }); } catch { /* gecici klasor */ } }
+            }
+
             const logDate = new Date(), pad = n => String(n).padStart(2, '0');
             const stamp = `${logDate.getFullYear()}-${pad(logDate.getMonth() + 1)}-${pad(logDate.getDate())} ${pad(logDate.getHours())}:${pad(logDate.getMinutes())}:${pad(logDate.getSeconds())}`;
             fs.writeFileSync(path.join(consoleDir, 'logs', stamp.slice(0, 10) + '.log'),
