@@ -64,8 +64,13 @@ const ENGAGE_TTL_MS = 45 * 24 * 60 * 60 * 1000;
 // VARSAYILAN KAPALI (14 Kas 2026, Said isteği): cevapsız numara susturması müşteri isterse Ayarlar >
 // Ban koruması'ndan açılır. Mevcut kurulumlar GUARD_OFF_MIGRATION ile bir kez kapatılır (bkz. load):
 // eskiden varsayılan açık olduğu ve ayar formu her kayıtta enabled yazdığı için kimse bilerek açmamıştı.
-const DEFAULT_GUARD = { enabled: false, noReplyLimit: 6, askSaveContact: true, reinstateDays: 15 };
+// TEK DENEME (22 Kas 2026, Said isteği): süre dolunca numara 6 mesajlık yeni seriyle değil TEK mesajla denenir
+// (streak = limit − 1): cevap gelirse açılır, gelmezse hemen yeniden beklemeye alınır ve süre yeniden başlar.
+// Varsayılan 7 gün (7 ya da 14 seçilir). Ayar formu her kayıtta gün sayısını yazdığından eski "15" bilinçli bir
+// seçim değildi: REINSTATE_7_MIGRATION ile bir kez 7'ye çekilir; başka bir değer (ör. 14, 0) korunur.
+const DEFAULT_GUARD = { enabled: false, noReplyLimit: 6, askSaveContact: true, reinstateDays: 7 };
 const GUARD_OFF_MIGRATION = '2026-11-14';
+const REINSTATE_7_MIGRATION = '2026-11-22';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const dayKey = (d = new Date()) => d.toISOString().slice(0, 10);
@@ -97,6 +102,12 @@ function load() {
     if (state.guardDefaultOff !== GUARD_OFF_MIGRATION) {
         state.guard.enabled = false;
         state.guardDefaultOff = GUARD_OFF_MIGRATION;
+        save();
+    }
+    // Tek seferlik: eski varsayılan 15 gün → 7 gün (tek deneme ile birlikte).
+    if (state.reinstate7 !== REINSTATE_7_MIGRATION) {
+        if (state.guard.reinstateDays === 15) state.guard.reinstateDays = DEFAULT_GUARD.reinstateDays;
+        state.reinstate7 = REINSTATE_7_MIGRATION;
         save();
     }
 }
@@ -325,7 +336,7 @@ function guardConfig() {
         enabled: g.enabled === undefined ? DEFAULT_GUARD.enabled : g.enabled === true,
         noReplyLimit: Math.max(1, Number(g.noReplyLimit) || DEFAULT_GUARD.noReplyLimit),
         askSaveContact: g.askSaveContact === undefined ? DEFAULT_GUARD.askSaveContact : g.askSaveContact === true,
-        // Hiç yazılmamışsa varsayılan (15 gün); 0 yazılmışsa otomatik geri alma kapalı.
+        // Hiç yazılmamışsa varsayılan (7 gün); 0 yazılmışsa otomatik geri alma kapalı.
         reinstateDays: g.reinstateDays === undefined || g.reinstateDays === null ? DEFAULT_GUARD.reinstateDays : Math.max(0, Math.floor(Number(g.reinstateDays)) || 0),
     };
 }
@@ -346,8 +357,10 @@ function setGuard(patch = {}) {
 function reinstateDue(e, g, now = Date.now()) {
     return g.reinstateDays > 0 && (e.lastOutAt || 0) > 0 && now - e.lastOutAt >= g.reinstateDays * DAY_MS;
 }
-function reinstate(e, now = Date.now()) {
-    e.streak = 0;
+// Tek deneme: bir sonraki otomatik mesaj limite ulaştırır. Cevap gelirse onIncoming streak'i 0 yapar (açılır);
+// gelmezse numara o mesajla yeniden susar ve süre o mesajdan (lastOutAt) yeniden sayılır.
+function reinstate(e, now = Date.now(), g = guardConfig()) {
+    e.streak = Math.max(0, g.noReplyLimit - 1);
     e.reinstatedAt = now;
 }
 // Süresi dolan susturmaları toplu geri alır (tek kayıt). Açılışta, saatte bir ve özet istenince çalışır; kaç numara döndüğünü verir.
@@ -356,7 +369,7 @@ function reinstateExpired(now = Date.now()) {
     if (!g.enabled || !g.reinstateDays) return 0;
     let n = 0;
     for (const e of Object.values(state.engage || {})) {
-        if (e.streak >= g.noReplyLimit && reinstateDue(e, g, now)) { reinstate(e, now); n++; }
+        if (e.streak >= g.noReplyLimit && reinstateDue(e, g, now)) { reinstate(e, now, g); n++; }
     }
     if (n) save();
     return n;
@@ -368,8 +381,8 @@ function isSuspended(phone) {
     if (!g.enabled) return false;
     const e = state.engage && state.engage[normPhone(phone)];
     if (!e || e.streak < g.noReplyLimit) return false;
-    // Süre dolduysa numara yeniden devreye girer: streak sıfırdan sayılır ("Durdurulanları sıfırla" ile aynı sonuç).
-    if (reinstateDue(e, g)) { reinstate(e); saveSoon(); return false; }
+    // Süre dolduysa numara tek mesajlık denemeye açılır (bkz. reinstate); cevap yoksa o mesajla yeniden susar.
+    if (reinstateDue(e, g)) { reinstate(e, Date.now(), g); saveSoon(); return false; }
     return true;
 }
 // İlk (otomatik) temas mı? → "numaramızı kaydedin" ricası yalnız ilk mesajda eklensin.

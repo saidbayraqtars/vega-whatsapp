@@ -1374,15 +1374,220 @@ async function rescanLast24h(pool, tbl) {
     } catch (e) { console.error('[Watcher] 24s yeniden tarama:', e.message); }
 }
 
+// ─── SMS izni sonradan verilen belgeler (consentWait) ──────────────────────────
+// "Sadece SMS Gönder izni olanlara" açıkken izni olmayan carinin belgesi atlanır. Cari Vega'da izin
+// alırsa (SMSGONDER 0→1) belge CONSENT_WAIT_DAYS gün içinde bir kez daha denenir; daha eskisi düşer.
+// state.consentWait[tbl][IND] = ilk atlanma zamanı (ms). Bekleyenler CONSENT_SCAN_MS'de bir yoklanır.
+const CONSENT_WAIT_DAYS = 7;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const CONSENT_SCAN_MS = 10 * 60 * 1000;
+const CONSENT_MAX = 5000;
+let lastConsentScanAt = 0;
+
+function consentWaitAdd(tbl, row) {
+    if (!state.consentWait || typeof state.consentWait !== 'object') state.consentWait = {};
+    const w = state.consentWait[tbl] || (state.consentWait[tbl] = {});
+    if (w[row.IND]) return;
+    w[row.IND] = Date.now();
+    // Sınır: en eskiler düşer (dosya şişmesin).
+    const keys = Object.keys(w);
+    if (keys.length > CONSENT_MAX) keys.sort((a, b) => w[a] - w[b]).slice(0, keys.length - CONSENT_MAX).forEach(k => delete w[k]);
+    saveState();
+}
+
+function consentWaitCount() {
+    const all = state.consentWait || {};
+    return Object.values(all).reduce((n, w) => n + Object.keys(w || {}).length, 0);
+}
+
+// Bekleyen belgelerden izni gelenleri yeniden okuyup normal yoldan gönderir. Süresi dolan, silinen
+// ya da artık kurala uymayan belge listeden çıkar. İzin hâlâ yoksa bekler (log yazılmaz).
+async function processConsentWait(pool, tbl, rules, cnt, now = Date.now()) {
+    const w = state.consentWait && state.consentWait[tbl];
+    if (!w || !Object.keys(w).length) return;
+    if (now - lastConsentScanAt < CONSENT_SCAN_MS) return;
+    lastConsentScanAt = now;
+
+    let changed = false;
+    for (const k of Object.keys(w)) {
+        if (now - w[k] > CONSENT_WAIT_DAYS * DAY_MS) { delete w[k]; changed = true; }
+    }
+    const inds = Object.keys(w).map(Number).filter(Number.isFinite);
+    if (!inds.length) { if (changed) saveState(); return; }
+
+    let rows = [];
+    for (const part of chunkList(inds)) {
+        const r = pool.request();
+        const names = part.map((v, i) => { r.input(`i${i}`, deps.sql.Int, v); return `@i${i}`; });
+        rows = rows.concat((await r.query(`
+            SELECT h.IND, h.FIRMANO, h.BORC, h.ALACAK, h.BAKIYE, h.EVRAKNO, h.TARIH, h.IZAHAT, h.PARABIRIMI
+            FROM [${tbl}] h WHERE h.IND IN (${names.join(',')})
+        `)).recordset);
+    }
+    // Silinen belge: listeden çıkar.
+    const found = new Set(rows.map(r => String(r.IND)));
+    for (const k of Object.keys(w)) if (!found.has(k)) { delete w[k]; changed = true; }
+
+    // Yalnız izni artık var olan (ya da filtre kapatılmış) carilerin belgeleri işlenir.
+    const firmanos = [...new Set(rows.map(r => r.FIRMANO).filter(v => v != null))];
+    const contacts = firmanos.length ? await deps.resolveCariContacts(config.firmaNo, firmanos) : new Map();
+    const ready = rows.filter(r => !config.onlySmsGonder || (contacts.get(r.FIRMANO) || {}).smsGonder);
+    if (ready.length) {
+        await classifyRows(pool, tbl, ready);
+        const matched = [];
+        for (const row of ready) {
+            delete w[row.IND]; changed = true;
+            const m = matchRule(row, rules);
+            if (m) matched.push({ row, rule: m.rule, amount: m.amount });
+        }
+        if (matched.length) {
+            pushLog({ status: 'info', error: `SMS Gönder izni sonradan verildi — ${matched.length} bekleyen belge gönderiliyor` });
+            await processMatched(pool, tbl, matched, cnt, { fromConsentWait: true });
+        }
+    }
+    if (changed) saveState();
+}
+
+// Kural eşleşen belge satırlarını işler (cari çöz → filtreler → gönder/kuyruğa al). Yeni satırlar ve SMS izni
+// sonradan verilen bekleyen belgeler (consentWait) aynı yoldan geçer. Sayaçlar cnt'ye eklenir.
+async function processMatched(pool, tbl, matched, cnt, opts = {}) {
+    // Cari iletişim + kalan borç topluca çöz
+    const inds = [...new Set(matched.map(x => x.row.FIRMANO).filter(v => v != null))];
+    const contacts = await deps.resolveCariContacts(config.firmaNo, inds);
+    const borcMap = await fetchKalanBorc(pool, tbl, inds);
+    const bizFirma = await getBizFirma(); // {firmaadi} imzası (Firma Bilgileri)
+
+    for (const { row, rule, amount } of matched) {
+        if (typeof deps.isDocumentClaimed === 'function' && deps.isDocumentClaimed({
+            docType: rule.docType, evrak: row.EVRAKNO || '', firmaNo: config.firmaNo, donemNo: config.donemNo,
+        })) {
+            cnt.skipped++;
+            pushLog({ ind: row.IND, cariInd: row.FIRMANO, name: String(row.FIRMANO), evrak: row.EVRAKNO || '', ruleName: rule.name, status: 'info', error: '16 haneli satis faturasi PDF entegrasyonu tarafindan gonderilecek' });
+            continue;
+        }
+        // INSERT-guard: bu belge zaten bildirilmişse (sil+ekle ile gelen düzenleme)
+        // yeni mesaj ATMA — düzenleme/silme taraması tutar farkını/kaybı yakalar.
+        // Kimlik cari+tarih içerir: EVRAKNO tek başına tekil değil (bkz. docKeyOf).
+        if (watchActive() && docs[tbl] && docs[tbl][docKeyOf(rule.docType, row.FIRMANO, row.TARIH, row.EVRAKNO || '')]) {
+            cnt.skipped++;
+            pushLog({ ind: row.IND, cariInd: row.FIRMANO, name: String(row.FIRMANO), evrak: row.EVRAKNO || '', ruleName: rule.name, status: 'info', error: 'Belge zaten bildirildi — düzenleme olarak izleniyor' });
+            continue;
+        }
+        const c = contacts.get(row.FIRMANO) || {};
+        const kalanBorc = borcMap.has(row.FIRMANO) ? borcMap.get(row.FIRMANO) : (c.bakiye != null ? c.bakiye : null);
+        const bakiyeStr = kalanBorc != null ? fmtAmount(Math.abs(kalanBorc)) : '';
+        const durum = kalanBorc == null ? '' : (kalanBorc > 0 ? 'Borç' : kalanBorc < 0 ? 'Alacak' : '');
+        const base = {
+            ind: row.IND, cariInd: row.FIRMANO, name: c.name || String(row.FIRMANO),
+            firma: c.firma || c.name || String(row.FIRMANO), kod: c.kod || '', phone: c.phone || null,
+            tutar: fmtAmount(amount), evrak: row.EVRAKNO || '', bakiye: bakiyeStr, bakiyeDurum: durum,
+            ruleName: rule.name,
+            // Defter alanları (düzenleme/silme izleme için).
+            docType: rule.docType, ruleId: rule.id, amountNum: amount, direction: rule.direction, tarihISO: row.TARIH,
+        };
+
+        if (c.pasif) {
+            cnt.skipped++; pushLog({ ...base, status: 'pasif', error: 'Cari pasif (STATUS=2)' }); continue;
+        }
+        // Alacaklı cari (net bakiye < 0 = biz borçluyuz). VARSAYILAN: gönder.
+        // sendAlacakli=false ise eski KESİN KURAL döner (atla): tahsilat/bakiye mesajı
+        // "müşteri bize borçlu" izlenimi verir, kullanıcı kapatabilir.
+        if (config.sendAlacakli === false && kalanBorc != null && kalanBorc < 0) {
+            cnt.skipped++; pushLog({ ...base, status: 'alacakli', error: 'Cari alacaklı — "alacaklılara da gönder" kapalı, atlandı' }); continue;
+        }
+        if (!cariTipMatches(config.cariType, c.tip)) {
+            cnt.skipped++; pushLog({ ...base, status: 'wrongType', error: `Cari tipi filtre dışı (${c.tip || 'bilinmiyor'})` }); continue;
+        }
+        if (config.onlySmsGonder && !c.smsGonder) {
+            cnt.skipped++;
+            // İzin sonradan verilirse (CONSENT_WAIT_DAYS içinde) belge o zaman gönderilir; bekleyen tekrar loglanmaz.
+            if (!opts.fromConsentWait) {
+                consentWaitAdd(tbl, row);
+                pushLog({ ...base, status: 'noSmsConsent', error: `SMS Gönder izni yok (SMSGONDER kapalı) — izin ${CONSENT_WAIT_DAYS} gün içinde verilirse gönderilecek` });
+            }
+            continue;
+        }
+        if (!c.phone || !c.valid) {
+            cnt.skipped++; pushLog({ ...base, status: 'noPhone', error: 'Geçerli telefon yok' }); continue;
+        }
+        // Dönüş-budama (anti-ban): üst üste yanıt vermeyen numaraya gönderimi durdur.
+        if (typeof deps.isSuspended === 'function' && deps.isSuspended(c.phone)) {
+            cnt.skipped++; pushLog({ ...base, status: 'noReply', error: 'Üst üste yanıt yok — dönüş-budama ile atlandı (Anti-ban)' }); continue;
+        }
+
+        const vars = {
+            ad: c.name, firma: c.firma, tutar: fmtAmount(amount), kod: c.kod, evrak: row.EVRAKNO || '',
+            belge: rule.name, firmaadi: bizFirma,
+            tarih: row.TARIH ? new Date(row.TARIH).toLocaleDateString('tr-TR') : '',
+            bakiye: bakiyeStr, durum,
+        };
+        let text = renderTemplate(rule.template, vars);
+        // Sıraya girerse gönderim anında bu tarifle yeniden kurulur (refreshQueued);
+        // "numaramızı kaydedin" satırı tarife girmez, o an yeniden değerlendirilir.
+        const render = { kind: 'doc', tpl: rule.template, vars, withContent: rule.includeContent === true, content: null };
+        // Seçenek açıksa O AN kesilen belgenin (EVRAKNO) kalemlerini mesaja ekle.
+        if (rule.includeContent && typeof deps.buildDocContentText === 'function') {
+            try {
+                // amount = BORC/ALACAK = belgenin KDV DAHİL genel toplamı → içerik
+                // bloğundaki "Toplam" bununla yazılsın (kalem toplamı iskontoda sapar).
+                const content = await deps.buildDocContentText(config.firmaNo, config.donemNo, rule.docType, row.EVRAKNO, amount);
+                if (content) { text += '\n\n' + content; render.content = content; }
+                else if (!(amount > 0)) {
+                    cnt.skipped++; pushLog({ ...base, status: 'info', error: 'Tutarsız stok çıkışı — ürün satırı bulunamadı, gönderilmedi' }); continue;
+                }
+            } catch (e) { console.error('[Watcher] belge içeriği eklenemedi:', e.message); }
+        }
+        // İlk temasta "numaramızı kaydedin" ricası (kaydet-opt-in açıksa).
+        if (deps.saveContactText && typeof deps.shouldAskSave === 'function' && deps.shouldAskSave(c.phone)) {
+            text += '\n\n' + deps.saveContactText;
+        }
+        const media = loadMediaFromDescriptor(rule.media);
+
+        const targets = (config.sendAllPhones && Array.isArray(c.phones) && c.phones.length) ? c.phones : [c.phone];
+        for (const phone of targets) {
+            // Talep sayacı (otomatik yoğun trafik): bu mesaj gitmek istiyor. Eşik burada aşılırsa
+            // mod açılır ve aşağıdaki slowOn() dalı bu mesajı da sıraya alır (anında gitmez).
+            noteDemand(`doc:${tbl}:${row.IND}:${phone}`);
+            // Yoğun trafik: hiçbir mesaj anında gitmez; processPending aralıklı gönderir.
+            if (slowOn()) { enqueue(base, phone, text, 'Yoğun trafik modu — sırayla gönderilecek', rule.media, true, render); cnt.queued++; continue; }
+            // Gece penceresi: saat dışındaysa kuyruğa al, pencere açılınca gönderilir.
+            if (antiban.inQuietHours()) { enqueue(base, phone, text, antiban.quietReason(), rule.media, false, render); cnt.queued++; continue; }
+            if (!deps.waStatus().ready) {
+                enqueue(base, phone, text, 'WhatsApp bağlı değil — kuyruğa alındı, bağlanınca gönderilecek', rule.media, false, render); cnt.queued++; continue;
+            }
+            // Anti-ban tavanı (warm-up/saatlik/günlük) doldu → kuyruğa al, gönderme.
+            // Sonraki turlarda gate açılınca processPending gönderir.
+            const g = gateSend('belge');
+            if (!g.ok) {
+                enqueue(base, phone, text, `Gönderim tavanı: ${g.reason} — kuyruğa alındı`, rule.media, false, render); cnt.queued++; continue;
+            }
+            if (config.verifyOnWhatsApp) {
+                const chk = await deps.checkOnWhatsApp(phone);
+                if (!chk.exists) {
+                    if (chk.transient) { enqueue(base, phone, text, `Doğrulanamadı (${chk.error || 'geçici hata'}) — kuyruğa alındı`, rule.media, false, render); cnt.queued++; }
+                    else { cnt.skipped++; pushLog({ ...base, phone, status: 'notOnWhatsApp', error: 'WhatsApp kullanıcısı değil' }); }
+                    continue;
+                }
+            }
+            const res = await deps.waSend(phone, text, media, { simulateTyping: config.simulateTyping, typingMs: rand(1200, 2400), channel: 'belge' });
+            if (res.success) { noteSent('belge'); recordSentDoc(tbl, base, phone, res.id); cnt.sent++; pushLog({ ...base, phone, status: 'sent', message: text }); }
+            else { enqueue(base, phone, text, `Gönderilemedi (${res.error}) — kuyruğa alındı`, rule.media, false, render); cnt.queued++; }
+            await sleep(rand(8000, 20000));
+        }
+    }
+}
+
 // ─── Çekirdek: tek tarama ──────────────────────────────────────────────────────
 async function pollOnce() {
     if (polling) return;
     polling = true;
     lastPollAt = new Date().toISOString();
     lastError = null;
-    let sent = 0, skipped = 0, found = 0, queued = 0;
+    // Sayaçlar processMatched'e nesne olarak geçer.
+    const cnt = { sent: 0, skipped: 0, queued: 0 };
+    let found = 0;
 
-    try { sent += await processPending(); }
+    try { cnt.sent += await processPending(); }
     catch (e) { console.error('[Watcher] kuyruk işleme hatası:', e.message); }
 
     try {
@@ -1413,6 +1618,12 @@ async function pollOnce() {
         await rescanLast24h(pool, tbl);
         const lastSeen = state.lastSeenInd[tbl];
 
+        // SMS izni sonradan verilen bekleyen belgeler (kural varsa).
+        if (rules.length) {
+            try { await processConsentWait(pool, tbl, rules, cnt); }
+            catch (e) { console.error('[Watcher] SMS izni bekleyenler:', e.message); }
+        }
+
         // Watermark tavanı (kural eşleşmese de ilerleyebilsin).
         const rMax = pool.request();
         rMax.input('last', deps.sql.Int, lastSeen);
@@ -1421,7 +1632,7 @@ async function pollOnce() {
         // Hiç etkin kural yoksa: tarama sadece watermark'ı ilerletir (DB yükü minimum).
         if (!rules.length) {
             if (newMax > lastSeen) { state.lastSeenInd[tbl] = newMax; saveState(); }
-            lastResult = { sent, skipped, found: 0, note: sent ? `Kuyruktan ${sent} gönderildi` : 'Etkin belge tipi kuralı yok' };
+            lastResult = { sent: cnt.sent, skipped: cnt.skipped, found: 0, note: cnt.sent ? `Kuyruktan ${cnt.sent} gönderildi` : 'Etkin belge tipi kuralı yok' };
             return;
         }
 
@@ -1465,137 +1676,22 @@ async function pollOnce() {
         found = matched.length;
         if (!found) {
             if (newMax > lastSeen) { state.lastSeenInd[tbl] = newMax; saveState(); }
-            lastResult = { sent, skipped, found, note: sent ? `Kuyruktan ${sent} gönderildi` : (pending.length ? `Yeni belge yok (kuyrukta ${pending.length})` : 'Yeni belge yok') };
+            lastResult = { sent: cnt.sent, skipped: cnt.skipped, found, note: cnt.sent ? `Kuyruktan ${cnt.sent} gönderildi` : (pending.length ? `Yeni belge yok (kuyrukta ${pending.length})` : 'Yeni belge yok') };
             return;
         }
 
-        // Cari iletişim + kalan borç topluca çöz
-        const inds = [...new Set(matched.map(x => x.row.FIRMANO).filter(v => v != null))];
-        const contacts = await deps.resolveCariContacts(config.firmaNo, inds);
-        const borcMap = await fetchKalanBorc(pool, tbl, inds);
-        const bizFirma = await getBizFirma(); // {firmaadi} imzası (Firma Bilgileri)
-
-        for (const { row, rule, amount } of matched) {
-            if (typeof deps.isDocumentClaimed === 'function' && deps.isDocumentClaimed({
-                docType: rule.docType, evrak: row.EVRAKNO || '', firmaNo: config.firmaNo, donemNo: config.donemNo,
-            })) {
-                skipped++;
-                pushLog({ ind: row.IND, cariInd: row.FIRMANO, name: String(row.FIRMANO), evrak: row.EVRAKNO || '', ruleName: rule.name, status: 'info', error: '16 haneli satis faturasi PDF entegrasyonu tarafindan gonderilecek' });
-                continue;
-            }
-            // INSERT-guard: bu belge zaten bildirilmişse (sil+ekle ile gelen düzenleme)
-            // yeni mesaj ATMA — düzenleme/silme taraması tutar farkını/kaybı yakalar.
-            // Kimlik cari+tarih içerir: EVRAKNO tek başına tekil değil (bkz. docKeyOf).
-            if (watchActive() && docs[tbl] && docs[tbl][docKeyOf(rule.docType, row.FIRMANO, row.TARIH, row.EVRAKNO || '')]) {
-                skipped++;
-                pushLog({ ind: row.IND, cariInd: row.FIRMANO, name: String(row.FIRMANO), evrak: row.EVRAKNO || '', ruleName: rule.name, status: 'info', error: 'Belge zaten bildirildi — düzenleme olarak izleniyor' });
-                continue;
-            }
-            const c = contacts.get(row.FIRMANO) || {};
-            const kalanBorc = borcMap.has(row.FIRMANO) ? borcMap.get(row.FIRMANO) : (c.bakiye != null ? c.bakiye : null);
-            const bakiyeStr = kalanBorc != null ? fmtAmount(Math.abs(kalanBorc)) : '';
-            const durum = kalanBorc == null ? '' : (kalanBorc > 0 ? 'Borç' : kalanBorc < 0 ? 'Alacak' : '');
-            const base = {
-                ind: row.IND, cariInd: row.FIRMANO, name: c.name || String(row.FIRMANO),
-                firma: c.firma || c.name || String(row.FIRMANO), kod: c.kod || '', phone: c.phone || null,
-                tutar: fmtAmount(amount), evrak: row.EVRAKNO || '', bakiye: bakiyeStr, bakiyeDurum: durum,
-                ruleName: rule.name,
-                // Defter alanları (düzenleme/silme izleme için).
-                docType: rule.docType, ruleId: rule.id, amountNum: amount, direction: rule.direction, tarihISO: row.TARIH,
-            };
-
-            if (c.pasif) {
-                skipped++; pushLog({ ...base, status: 'pasif', error: 'Cari pasif (STATUS=2)' }); continue;
-            }
-            // Alacaklı cari (net bakiye < 0 = biz borçluyuz). VARSAYILAN: gönder.
-            // sendAlacakli=false ise eski KESİN KURAL döner (atla): tahsilat/bakiye mesajı
-            // "müşteri bize borçlu" izlenimi verir, kullanıcı kapatabilir.
-            if (config.sendAlacakli === false && kalanBorc != null && kalanBorc < 0) {
-                skipped++; pushLog({ ...base, status: 'alacakli', error: 'Cari alacaklı — "alacaklılara da gönder" kapalı, atlandı' }); continue;
-            }
-            if (!cariTipMatches(config.cariType, c.tip)) {
-                skipped++; pushLog({ ...base, status: 'wrongType', error: `Cari tipi filtre dışı (${c.tip || 'bilinmiyor'})` }); continue;
-            }
-            if (config.onlySmsGonder && !c.smsGonder) {
-                skipped++; pushLog({ ...base, status: 'noSmsConsent', error: 'SMS Gönder izni yok (SMSGONDER kapalı)' }); continue;
-            }
-            if (!c.phone || !c.valid) {
-                skipped++; pushLog({ ...base, status: 'noPhone', error: 'Geçerli telefon yok' }); continue;
-            }
-            // Dönüş-budama (anti-ban): üst üste yanıt vermeyen numaraya gönderimi durdur.
-            if (typeof deps.isSuspended === 'function' && deps.isSuspended(c.phone)) {
-                skipped++; pushLog({ ...base, status: 'noReply', error: 'Üst üste yanıt yok — dönüş-budama ile atlandı (Anti-ban)' }); continue;
-            }
-
-            const vars = {
-                ad: c.name, firma: c.firma, tutar: fmtAmount(amount), kod: c.kod, evrak: row.EVRAKNO || '',
-                belge: rule.name, firmaadi: bizFirma,
-                tarih: row.TARIH ? new Date(row.TARIH).toLocaleDateString('tr-TR') : '',
-                bakiye: bakiyeStr, durum,
-            };
-            let text = renderTemplate(rule.template, vars);
-            // Sıraya girerse gönderim anında bu tarifle yeniden kurulur (refreshQueued);
-            // "numaramızı kaydedin" satırı tarife girmez, o an yeniden değerlendirilir.
-            const render = { kind: 'doc', tpl: rule.template, vars, withContent: rule.includeContent === true, content: null };
-            // Seçenek açıksa O AN kesilen belgenin (EVRAKNO) kalemlerini mesaja ekle.
-            if (rule.includeContent && typeof deps.buildDocContentText === 'function') {
-                try {
-                    // amount = BORC/ALACAK = belgenin KDV DAHİL genel toplamı → içerik
-                    // bloğundaki "Toplam" bununla yazılsın (kalem toplamı iskontoda sapar).
-                    const content = await deps.buildDocContentText(config.firmaNo, config.donemNo, rule.docType, row.EVRAKNO, amount);
-                    if (content) { text += '\n\n' + content; render.content = content; }
-                    else if (!(amount > 0)) {
-                        skipped++; pushLog({ ...base, status: 'info', error: 'Tutarsız stok çıkışı — ürün satırı bulunamadı, gönderilmedi' }); continue;
-                    }
-                } catch (e) { console.error('[Watcher] belge içeriği eklenemedi:', e.message); }
-            }
-            // İlk temasta "numaramızı kaydedin" ricası (kaydet-opt-in açıksa).
-            if (deps.saveContactText && typeof deps.shouldAskSave === 'function' && deps.shouldAskSave(c.phone)) {
-                text += '\n\n' + deps.saveContactText;
-            }
-            const media = loadMediaFromDescriptor(rule.media);
-
-            const targets = (config.sendAllPhones && Array.isArray(c.phones) && c.phones.length) ? c.phones : [c.phone];
-            for (const phone of targets) {
-                // Talep sayacı (otomatik yoğun trafik): bu mesaj gitmek istiyor. Eşik burada aşılırsa
-                // mod açılır ve aşağıdaki slowOn() dalı bu mesajı da sıraya alır (anında gitmez).
-                noteDemand(`doc:${tbl}:${row.IND}:${phone}`);
-                // Yoğun trafik: hiçbir mesaj anında gitmez; processPending aralıklı gönderir.
-                if (slowOn()) { enqueue(base, phone, text, 'Yoğun trafik modu — sırayla gönderilecek', rule.media, true, render); queued++; continue; }
-                // Gece penceresi: saat dışındaysa kuyruğa al, pencere açılınca gönderilir.
-                if (antiban.inQuietHours()) { enqueue(base, phone, text, antiban.quietReason(), rule.media, false, render); queued++; continue; }
-                if (!deps.waStatus().ready) {
-                    enqueue(base, phone, text, 'WhatsApp bağlı değil — kuyruğa alındı, bağlanınca gönderilecek', rule.media, false, render); queued++; continue;
-                }
-                // Anti-ban tavanı (warm-up/saatlik/günlük) doldu → kuyruğa al, gönderme.
-                // Sonraki turlarda gate açılınca processPending gönderir.
-                const g = gateSend('belge');
-                if (!g.ok) {
-                    enqueue(base, phone, text, `Gönderim tavanı: ${g.reason} — kuyruğa alındı`, rule.media, false, render); queued++; continue;
-                }
-                if (config.verifyOnWhatsApp) {
-                    const chk = await deps.checkOnWhatsApp(phone);
-                    if (!chk.exists) {
-                        if (chk.transient) { enqueue(base, phone, text, `Doğrulanamadı (${chk.error || 'geçici hata'}) — kuyruğa alındı`, rule.media, false, render); queued++; }
-                        else { skipped++; pushLog({ ...base, phone, status: 'notOnWhatsApp', error: 'WhatsApp kullanıcısı değil' }); }
-                        continue;
-                    }
-                }
-                const res = await deps.waSend(phone, text, media, { simulateTyping: config.simulateTyping, typingMs: rand(1200, 2400), channel: 'belge' });
-                if (res.success) { noteSent('belge'); recordSentDoc(tbl, base, phone, res.id); sent++; pushLog({ ...base, phone, status: 'sent', message: text }); }
-                else { enqueue(base, phone, text, `Gönderilemedi (${res.error}) — kuyruğa alındı`, rule.media, false, render); queued++; }
-                await sleep(rand(8000, 20000));
-            }
-        }
+        await processMatched(pool, tbl, matched, cnt);
 
         if (newMax > state.lastSeenInd[tbl]) { state.lastSeenInd[tbl] = newMax; saveState(); }
-        const bits = [`${sent} gönderildi`];
-        if (queued) bits.push(`${queued} kuyrukta`);
-        if (skipped) bits.push(`${skipped} atlandı`);
-        lastResult = { sent, skipped, found, queued, note: bits.join(', ') };
+        const bits = [`${cnt.sent} gönderildi`];
+        if (cnt.queued) bits.push(`${cnt.queued} kuyrukta`);
+        if (cnt.skipped) bits.push(`${cnt.skipped} atlandı`);
+        const cw = consentWaitCount();
+        if (cw) bits.push(`${cw} SMS izni bekliyor`);
+        lastResult = { sent: cnt.sent, skipped: cnt.skipped, found, queued: cnt.queued, note: bits.join(', ') };
     } catch (e) {
         lastError = e.message;
-        lastResult = { sent, skipped, found, note: 'Hata: ' + e.message };
+        lastResult = { sent: cnt.sent, skipped: cnt.skipped, found, note: 'Hata: ' + e.message };
         console.error('[Watcher] tarama hatası:', e.message);
     } finally {
         polling = false;

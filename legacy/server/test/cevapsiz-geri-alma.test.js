@@ -25,37 +25,67 @@ function sustur(stats, phone = NUMARA, adet = 6) {
     for (let i = 0; i < adet; i++) stats.recordSent({ id: `m${phone}-${i}`, phone, channel: 'belge' });
 }
 
-test('varsayılan 15 gün: susturulan numara 15 gün dolmadan kapalı, dolunca açılır', (t) => {
+test('varsayılan 7 gün: susturulan numara 7 gün dolmadan kapalı, dolunca açılır', (t) => {
     const { stats } = taze(t);
-    assert.equal(stats.guardConfig().reinstateDays, 15);
+    assert.equal(stats.guardConfig().reinstateDays, 7);
     sustur(stats);
     assert.equal(stats.isSuspended(NUMARA), true);
 
-    t.mock.timers.tick(14 * GUN + 23 * 60 * 60 * 1000);
-    assert.equal(stats.isSuspended(NUMARA), true, '15 gün dolmadan susturma sürer');
+    t.mock.timers.tick(6 * GUN + 23 * 60 * 60 * 1000);
+    assert.equal(stats.isSuspended(NUMARA), true, '7 gün dolmadan susturma sürer');
 
     t.mock.timers.tick(2 * 60 * 60 * 1000);
-    assert.equal(stats.isSuspended(NUMARA), false, '15 gün dolunca numara yeniden devreye girer');
+    assert.equal(stats.isSuspended(NUMARA), false, '7 gün dolunca numara yeniden denenir');
 });
 
-test('geri alınınca streak sıfırdan sayılır: tekrar limit kadar cevapsız gidince yine susar', (t) => {
+test('tek deneme: geri alınan numaraya tek mesaj gider, cevap yoksa hemen yeniden susar ve süre o mesajdan sayılır', (t) => {
     const { stats } = taze(t);
     sustur(stats);
-    t.mock.timers.tick(16 * GUN);
+    t.mock.timers.tick(8 * GUN);
     assert.equal(stats.isSuspended(NUMARA), false);
 
-    // "Durdurulanları sıfırla" ile aynı sonuç: 6 mesaj daha gidebilir, 6. cevapsızda yine durur.
-    for (let i = 0; i < 5; i++) {
-        stats.recordSent({ id: `y${i}`, phone: NUMARA, channel: 'belge' });
-        assert.equal(stats.isSuspended(NUMARA), false, `${i + 1}. mesajdan sonra susmamalı`);
+    stats.recordSent({ id: 'y0', phone: NUMARA, channel: 'belge' });
+    assert.equal(stats.isSuspended(NUMARA), true, 'tek cevapsız denemeden sonra yine beklemede');
+
+    // Süre yeni denemeden sayılır, eski susturmadan değil.
+    t.mock.timers.tick(6 * GUN);
+    assert.equal(stats.isSuspended(NUMARA), true);
+    t.mock.timers.tick(1 * GUN + 60 * 1000);
+    assert.equal(stats.isSuspended(NUMARA), false, 'bir sonraki 7 günde yine tek deneme');
+    stats.recordSent({ id: 'y1', phone: NUMARA, channel: 'reminder' });
+    assert.equal(stats.isSuspended(NUMARA), true);
+});
+
+test('tek denemeye cevap gelirse numara tamamen açılır: yeniden limit kadar mesaj gidebilir', (t) => {
+    const { stats } = taze(t);
+    sustur(stats);
+    t.mock.timers.tick(8 * GUN);
+    assert.equal(stats.isSuspended(NUMARA), false);
+    stats.recordSent({ id: 'y0', phone: NUMARA, channel: 'belge' });
+    stats.onIncoming(NUMARA);
+    assert.equal(stats.isSuspended(NUMARA), false);
+    for (let i = 1; i < 6; i++) {
+        stats.recordSent({ id: `z${i}`, phone: NUMARA, channel: 'belge' });
+        assert.equal(stats.isSuspended(NUMARA), false, `${i}. mesajdan sonra susmamalı`);
     }
-    stats.recordSent({ id: 'y5', phone: NUMARA, channel: 'belge' });
+    stats.recordSent({ id: 'z6', phone: NUMARA, channel: 'belge' });
+    assert.equal(stats.isSuspended(NUMARA), true);
+});
+
+test('14 gün seçilince deneme 14 günde bir; "Durdurulanları sıfırla" ise tam açar', (t) => {
+    const { stats } = taze(t);
+    stats.setGuard({ reinstateDays: 14 });
+    sustur(stats);
+    t.mock.timers.tick(13 * GUN);
+    assert.equal(stats.isSuspended(NUMARA), true);
+    t.mock.timers.tick(1 * GUN + 60 * 1000);
+    assert.equal(stats.isSuspended(NUMARA), false);
+    stats.recordSent({ id: 'y0', phone: NUMARA, channel: 'belge' });
     assert.equal(stats.isSuspended(NUMARA), true);
 
-    // Süre yeni susturmadan (son mesajdan) sayılır, eski tarihten değil.
-    t.mock.timers.tick(10 * GUN);
-    assert.equal(stats.isSuspended(NUMARA), true);
-    t.mock.timers.tick(6 * GUN);
+    // Elle sıfırlama eskisi gibi seriyi baştan başlatır (6 mesaj).
+    stats.resetEngage(NUMARA);
+    for (let i = 0; i < 5; i++) stats.recordSent({ id: `r${i}`, phone: NUMARA, channel: 'belge' });
     assert.equal(stats.isSuspended(NUMARA), false);
 });
 
@@ -112,10 +142,10 @@ test('toplu geri alma: yalnız süresi dolanlar açılır, özet ve kayıt buna 
     t.mock.timers.tick(6 * GUN); // birincisi 16 gündür, ikincisi 6 gündür susturulu
 
     const once = stats.engageSummary(); // özet istenince süresi dolanlar geri alınır
-    assert.equal(once.reinstateDays, 15);
+    assert.equal(once.reinstateDays, 7);
     assert.equal(once.suspendedCount, 1);
     assert.equal(once.suspended[0].phone, '905000000002');
-    assert.equal(once.suspended[0].reinstateAt, once.suspended[0].lastOutAt + 15 * GUN, 'geri alınma zamanı listede görünür');
+    assert.equal(once.suspended[0].reinstateAt, once.suspended[0].lastOutAt + 7 * GUN, 'geri alınma zamanı listede görünür');
 
     // Kayıt diske yazıldı: yeniden yüklenince birinci numara açık kalır, ikincisi susturulu kalır.
     const yeni = (() => {
@@ -181,4 +211,30 @@ test('açılışta (configure) süresi dolmuş susturmalar geri alınır: uygula
     yeni.configure(dir);
     assert.equal(yeni.engageSummary().suspendedCount, 0);
     assert.equal(yeni.isSuspended(NUMARA), false);
+});
+
+test('güncelleme geçişi: eski varsayılan 15 gün bir kez 7 güne çekilir; başka seçilmiş değer korunur', (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-22T09:00:00Z') });
+    const kur = (guard) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vega-stats-'));
+        t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+        fs.mkdirSync(path.join(dir, 'data'));
+        fs.writeFileSync(path.join(dir, 'data', 'stats.json'), JSON.stringify({ days: {}, engage: {}, guard, guardDefaultOff: '2026-11-14' }));
+        delete require.cache[require.resolve('../stats')];
+        const stats = require('../stats');
+        stats.configure(dir);
+        return { stats, dir };
+    };
+    const a = kur({ enabled: true, noReplyLimit: 6, askSaveContact: true, reinstateDays: 15 });
+    assert.equal(a.stats.guardConfig().reinstateDays, 7);
+    assert.equal(a.stats.guardConfig().enabled, true, 'açık ayar korunur');
+    // Geçişten sonra kullanıcı yeniden 15 seçerse bir daha değiştirilmez.
+    a.stats.setGuard({ reinstateDays: 15 });
+    delete require.cache[require.resolve('../stats')];
+    const yeni = require('../stats');
+    yeni.configure(a.dir);
+    assert.equal(yeni.guardConfig().reinstateDays, 15);
+
+    assert.equal(kur({ enabled: true, reinstateDays: 14 }).stats.guardConfig().reinstateDays, 14);
+    assert.equal(kur({ enabled: true, reinstateDays: 0 }).stats.guardConfig().reinstateDays, 0);
 });

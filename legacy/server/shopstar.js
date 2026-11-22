@@ -342,11 +342,13 @@ function planVars(plan) {
 }
 
 // ─── Ortak alıcı kontrolleri ─────────────────────────────────────────────────
+// İzin yokluğu ayrı tutulur: ödeme bildirimi kuyrukta bekler, izin kuyruk süresi içinde gelirse gider.
+const NO_CONSENT = '"SMS Gönder" izni yok';
 // null = gönderilebilir; aksi halde atlama sebebi.
 function recipientBlock(contact) {
     if (!contact || contact.missing) return 'Cari kartı bulunamadı';
     if (contact.pasif) return 'Cari pasif (STATUS=2)';
-    if (config.onlySmsGonder && !contact.smsGonder) return '"SMS Gönder" izni yok';
+    if (config.onlySmsGonder && !contact.smsGonder) return NO_CONSENT;
     if (!contact.phone || !contact.valid) return 'Geçerli telefon yok';
     if (targetPhones(contact).length) return null;
     const optedOut = (p) => typeof deps.isOptedOut === 'function' && deps.isOptedOut(p);
@@ -545,6 +547,16 @@ async function processPayQueue(pool, T, { manual = false } = {}) {
 
         if (odenen < (config.payment.minAmount || 0)) { done('skipped'); continue; }
         const block = recipientBlock(contact);
+        // SMS izni yok: kuyrukta kalsın (en çok PAY_QUEUE_MAX_AGE_MS); cari izin verirse sonraki turda gider. Bir kez loglanır.
+        if (block === NO_CONSENT && !manual) {
+            if (!items.some(x => x.consentLogged)) {
+                items.forEach(x => { x.consentLogged = true; });
+                saveState();
+                pushLog({ ...logBase, status: 'skipped', error: `${block} — izin 2 gün içinde verilirse gönderilecek` });
+            }
+            waiting++;
+            continue;
+        }
         if (block) { done('skipped'); pushLog({ ...logBase, status: 'skipped', error: block }); continue; }
 
         const paidOff = kalanNum <= 0.009;
