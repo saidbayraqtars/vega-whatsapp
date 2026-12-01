@@ -387,7 +387,7 @@ function createSession({ id, authDir, label = '' }) {
                 lib = await loadBaileys(eng);
             }
             sockEngine = eng;
-            const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = lib;
+            const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, makeCacheableSignalKeyStore } = lib;
 
             ensureDir(AUTH_DIR);
             prepareAuthForEngine(AUTH_DIR, eng, waEvent);
@@ -401,7 +401,16 @@ function createSession({ id, authDir, label = '' }) {
 
             let version;
             try {
-                const fetched = await fetchLatestBaileysVersion();
+                // Önce web.whatsapp.com'daki güncel sürüm. Baileys'in GitHub'daki sürüm dosyası
+                // bayat kalabiliyor; 2026-12-01'de oradaki 2.3000.1043857760 WhatsApp'ça 405 ile
+                // reddedildi, QR hiç gelmedi. Web sorgusu başarısızsa Baileys dosyasına düşülür.
+                let fetched = typeof fetchLatestWaWebVersion === 'function'
+                    ? await fetchLatestWaWebVersion({}).catch(() => null)
+                    : null;
+                if (!fetched || fetched.error || !Array.isArray(fetched.version)) {
+                    fetched = await fetchLatestBaileysVersion();
+                    if (fetched.error) throw fetched.error;
+                }
                 version = fetched.version;
                 saveCachedVersion(version);
                 console.log(`[WhatsApp:${id}] WA protokol sürümü:`, version.join('.'));
