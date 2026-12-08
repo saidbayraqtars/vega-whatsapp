@@ -82,6 +82,39 @@ const saveCachedVersion = (version) => {
     catch { /* yok say */ }
 };
 
+// Bilinen en düşük "çalışan" sürüm (Aralık 2026). Baileys'in pakete gömülü sürümü
+// (6.7.23: 2.3000.1023223821) çok eski; WhatsApp onu 405 ile reddediyor. Hiçbir
+// kaynak cevap vermezse bile bundan eskisine düşülmez.
+const VERSION_FLOOR = [2, 3000, 1057620564];
+const isValidVersion = (v) => Array.isArray(v) && v.length === 3 && v.every((n) => Number.isInteger(n) && n >= 0);
+const cmpVersion = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+const maxVersion = (...vs) => vs.filter(isValidVersion).reduce((m, v) => (!m || cmpVersion(v, m) > 0 ? v : m), null);
+
+// DİKKAT: Baileys'in fetchLatest*Version fonksiyonları ağ hatasında THROW ETMEZ;
+// { version: <gömülü eski sürüm>, isLatest: false } döner. Eskiden bunu başarı sanıp
+// eski sürümle bağlanıyor (→ 405 döngüsü) ve önbelleği de eski sürümle eziyorduk.
+// Yalnız isLatest=true sonuçlar kabul edilir; en yenisi seçilir.
+const resolveWaVersion = async (...fetchers) => {
+    const fresh = [];
+    for (const fn of fetchers) {
+        if (typeof fn !== 'function') continue;
+        try {
+            const r = await fn({ timeout: 10_000 });
+            if (r?.isLatest && isValidVersion(r.version)) fresh.push(r.version);
+            else console.warn('[WhatsApp] Sürüm kaynağı güncel değer vermedi:', r?.error?.message || 'isLatest=false');
+        } catch (err) {
+            console.warn('[WhatsApp] Sürüm kaynağı hata verdi:', err.message);
+        }
+    }
+    const freshBest = maxVersion(...fresh);
+    if (freshBest) saveCachedVersion(freshBest);
+    const version = maxVersion(freshBest, loadCachedVersion(), VERSION_FLOOR);
+    const src = freshBest && cmpVersion(version, freshBest) === 0 ? 'canlı' : 'önbellek/taban';
+    console.log(`[WhatsApp] WA protokol sürümü: ${version.join('.')} (${src})`);
+    waEvent(`version ${version.join('.')} src=${src}`);
+    return version;
+};
+
 // ─── Bağlantı bekleyicileri ──────────────────────────────────────────────────
 // Bağlantı koptuğunda gönderim döngüleri burada bekler; "open" gelince hepsi
 // uyandırılır. Böylece mesajlar kaybolmaz, sırada birikir ve bağlanınca akar.
@@ -185,22 +218,15 @@ const initializeWhatsApp = async () => {
     console.log('[WhatsApp] Başlatılıyor...');
 
     try {
-        const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } =
-            await loadBaileys();
+        const {
+            default: makeWASocket, useMultiFileAuthState, DisconnectReason,
+            fetchLatestBaileysVersion, fetchLatestWaWebVersion,
+        } = await loadBaileys();
 
         ensureDir(AUTH_DIR);
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
-        let version;
-        try {
-            const fetched = await fetchLatestBaileysVersion();
-            version = fetched.version;
-            saveCachedVersion(version);
-            console.log('[WhatsApp] WA protokol sürümü:', version.join('.'));
-        } catch (err) {
-            version = loadCachedVersion() || undefined;
-            console.warn('[WhatsApp] Sürüm sorgulanamadı,', version ? `önbellek: ${version.join('.')}` : 'varsayılan kullanılacak.', '—', err.message);
-        }
+        const version = await resolveWaVersion(fetchLatestWaWebVersion, fetchLatestBaileysVersion);
 
         sock = makeWASocket({
             logger: makeLogger(),
