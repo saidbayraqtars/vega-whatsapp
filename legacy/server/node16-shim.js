@@ -66,6 +66,27 @@ if (!globalThis.__vegaNode16Shim) {
         }
         return origDerive(algorithm, baseKey, length);
     };
+
+    // 3) Baileys 7.1+ WA sürüm sorgusu (web.whatsapp.com/sw.js + GitHub), medya indirme
+    //    ve profil resmi için global fetch/Headers kullanıyor; Node 16'da yok (yalnız
+    //    bayrakla). undici 5 (Node >=14) ile doldurulur. Medya YÜKLEME (PDF gönderimi)
+    //    Node'da https modülüyle yapılıyor, buna bağlı değil.
+    if (typeof globalThis.fetch !== 'function') {
+        try {
+            const u = require('undici');
+            for (const k of ['fetch', 'Headers', 'Request', 'Response', 'FormData']) {
+                if (!globalThis[k] && u[k]) Object.defineProperty(globalThis, k, { value: u[k], configurable: true, writable: true });
+            }
+        } catch { /* undici yoksa sürüm sorgusu önbelleğe/tabana düşer */ }
+    }
+    if (!globalThis.ReadableStream) {
+        try {
+            const w = require('stream/web');
+            for (const k of ['ReadableStream', 'WritableStream', 'TransformStream']) {
+                if (!globalThis[k] && w[k]) Object.defineProperty(globalThis, k, { value: w[k], configurable: true, writable: true });
+            }
+        } catch { /* yok say */ }
+    }
 }
 
 module.exports = {};

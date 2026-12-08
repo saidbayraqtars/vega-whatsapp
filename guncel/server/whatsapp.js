@@ -67,6 +67,39 @@ const saveCachedVersion = (version) => {
     catch { /* yok say */ }
 };
 
+// Bilinen en düşük "çalışan" sürüm (2026-12-08 canlı denendi: QR geliyor). Daha eskisi
+// WhatsApp'ça 405 Connection Failure ile reddediliyor (canlı: 2.3000.1043857760 ve
+// 6.7.23'ün gömülü 2.3000.1023223821'i). Hiçbir kaynak cevap vermezse bile bundan
+// eskisine düşülmez; önbellekte eski sürüm kalmışsa da taban kullanılır.
+const VERSION_FLOOR = [2, 3000, 1057620564];
+const isValidVersion = (v) => Array.isArray(v) && v.length === 3 && v.every((n) => Number.isInteger(n) && n >= 0);
+const cmpVersion = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+const maxVersion = (...vs) => vs.filter(isValidVersion).reduce((m, v) => (!m || cmpVersion(v, m) > 0 ? v : m), null);
+
+// DİKKAT: Baileys'in fetchLatest*Version fonksiyonları ağ hatasında THROW ETMEZ;
+// { version: <gömülü eski sürüm>, isLatest: false } döner. Yalnız isLatest=true
+// sonuçlar kabul edilir; canlı sonuçlar, önbellek ve taban içinden en yenisi seçilir.
+const resolveWaVersion = async (fetchers, id = 'main', log = () => { }) => {
+    const fresh = [];
+    for (const fn of fetchers) {
+        if (typeof fn !== 'function') continue;
+        try {
+            const r = await fn({ timeout: 10_000 });
+            if (r && r.isLatest && isValidVersion(r.version)) fresh.push(r.version);
+            else console.warn(`[WhatsApp:${id}] Sürüm kaynağı güncel değer vermedi:`, (r && r.error && r.error.message) || 'isLatest=false');
+        } catch (err) {
+            console.warn(`[WhatsApp:${id}] Sürüm kaynağı hata verdi:`, err.message);
+        }
+    }
+    const freshBest = maxVersion(...fresh);
+    if (freshBest) saveCachedVersion(freshBest);
+    const version = maxVersion(freshBest, loadCachedVersion(), VERSION_FLOOR);
+    const src = freshBest && cmpVersion(version, freshBest) === 0 ? 'canlı' : 'önbellek/taban';
+    console.log(`[WhatsApp:${id}] WA protokol sürümü: ${version.join('.')} (${src})`);
+    log(`version ${version.join('.')} src=${src}`);
+    return version;
+};
+
 // Ağ/taşıma hatası mı? (internet kopması, DNS, sertifika/proxy müdahalesi…) Bunlar
 // oturumun bozuk olduğunu göstermez; auth ASLA silinmez, normal geri çekilmeyle
 // yeniden bağlanılır. Baileys bu hataları da 500 (badSession) koduyla bildirir.
@@ -76,16 +109,16 @@ const isTransportError = (msg) => TRANSPORT_ERR_RE.test(String(msg || ''));
 const shouldWipeBadSession = (isBadSession, fails) => !!isBadSession && fails >= 2;
 
 // ─── WhatsApp motoru (Baileys sürümü) ────────────────────────────────────────
-// 'v6' = @whiskeysockets/baileys 6.7 (varsayılan). 'v7' = Baileys 7 (npm takma adı
-// baileys7). Gizli numara (LID) düzenine geçmiş hesaplarda 6.7 mesajı eski tip
-// (telefon numaralı) oturumla şifreliyor; karşı telefon çözemiyor ve mesaj
-// "Mesaj bekleniyor" diye takılıyor (canlı: Ekmel Çeyiz 2026-10, 276 mesajın hiçbiri
-// teslim alındısı almadı). Baileys 7 LID eşleme deposu ve LID oturumları getiriyor.
-// Henüz sürüm adayı (rc) olduğu için müşteri başına Ayarlar'dan açılır; motor
-// değişince oturumlar SİLİNMEDEN yeniden bağlanır (restart).
-const ENGINES = { v6: '@whiskeysockets/baileys', v7: 'baileys7' };
-let engine = 'v6';
-const setEngine = (e) => { engine = ENGINES[e] ? e : 'v6'; return engine; };
+// 2026-12-08'den beri TEK motor: Baileys 7 ('v7'). 6.7 kaldırıldı: bakım almıyor,
+// gizli numara (LID) hesaplarında mesaj "Mesaj bekleniyor" diye takılıyordu (canlı:
+// Ekmel Çeyiz 2026-10) ve açılışta props sorgusu 400 bad-request dönüp bağlantı
+// kopuyordu (Baileys #2477, düzeltme yalnız 7.x'te). Ayarlar'daki motor seçimi kalktı.
+// 6.7 ile eşleşmiş oturum SİLİNMEZ; ilk açılışta yedeklenip Baileys 7 ile sürer
+// (bkz. prepareAuthForEngine), yeniden QR gerekmez.
+const ENGINES = { v7: '@whiskeysockets/baileys' };
+const engine = 'v7';
+// Eski çağrılar (config'te engine:'v6' kalmış olabilir) için: her zaman v7.
+const setEngine = () => engine;
 const getEngine = () => engine;
 
 // Baileys ESM modülü tüm oturumlarda ORTAK yüklenir (motor başına tek import).
@@ -372,18 +405,8 @@ function createSession({ id, authDir, label = '' }) {
         console.log(`[WhatsApp:${id}] Başlatılıyor...`);
 
         try {
-            let eng = engine;
-            let lib;
-            try {
-                lib = await loadBaileys(eng);
-            } catch (err) {
-                if (eng === 'v6') throw err;
-                // v7 yüklenemedi (eksik/bozuk paket): hesabı WhatsApp'sız bırakma, 6.7 ile aç.
-                console.error(`[WhatsApp:${id}] Yeni motor yüklenemedi, 6.7 ile devam:`, err.message);
-                waEvent(`engine-load-fail v7 ${err.message}`);
-                eng = 'v6';
-                lib = await loadBaileys(eng);
-            }
+            const eng = engine;
+            const lib = await loadBaileys(eng);
             sockEngine = eng;
             const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, makeCacheableSignalKeyStore } = lib;
 
@@ -397,25 +420,9 @@ function createSession({ id, authDir, label = '' }) {
                 ? { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, makeLogger()) }
                 : state;
 
-            let version;
-            try {
-                // Önce web.whatsapp.com'daki güncel sürüm. Baileys'in GitHub'daki sürüm dosyası
-                // bayat kalabiliyor; 2026-12-01'de oradaki 2.3000.1043857760 WhatsApp'ça 405 ile
-                // reddedildi, QR hiç gelmedi. Web sorgusu başarısızsa Baileys dosyasına düşülür.
-                let fetched = typeof fetchLatestWaWebVersion === 'function'
-                    ? await fetchLatestWaWebVersion({}).catch(() => null)
-                    : null;
-                if (!fetched || fetched.error || !Array.isArray(fetched.version)) {
-                    fetched = await fetchLatestBaileysVersion();
-                    if (fetched.error) throw fetched.error;
-                }
-                version = fetched.version;
-                saveCachedVersion(version);
-                console.log(`[WhatsApp:${id}] WA protokol sürümü:`, version.join('.'));
-            } catch (err) {
-                version = loadCachedVersion() || undefined;
-                console.warn(`[WhatsApp:${id}] Sürüm sorgulanamadı,`, version ? `önbellek: ${version.join('.')}` : 'varsayılan kullanılacak.', '—', err.message);
-            }
+            // Önce web.whatsapp.com, sonra Baileys deposu; en yenisi. Sorgular düşerse önbellek,
+            // o da eskiyse taban sürüm (bkz. resolveWaVersion) — 405'e yol açan eski sürüme inilmez.
+            const version = await resolveWaVersion([fetchLatestWaWebVersion, fetchLatestBaileysVersion], id, waEvent);
 
             sock = makeWASocket({
                 logger: makeLogger(),
@@ -895,4 +902,4 @@ function createSession({ id, authDir, label = '' }) {
     };
 }
 
-module.exports = { isTransportError, shouldWipeBadSession, createSession, toJid, baseDir, DATA_DIR, setEngine, getEngine, ENGINES, prepareAuthForEngine };
+module.exports = { resolveWaVersion, VERSION_FLOOR, isTransportError, shouldWipeBadSession, createSession, toJid, baseDir, DATA_DIR, setEngine, getEngine, ENGINES, prepareAuthForEngine };

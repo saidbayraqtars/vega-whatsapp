@@ -1,4 +1,4 @@
-// WhatsApp motoru (Baileys 6.7 / 7) geçişi. Çalıştırma: npm run test:antiban
+// WhatsApp motoru: tek motor Baileys 7; 6.7 oturumunun geçişi + WA sürüm seçimi. Çalıştırma: npm run test:antiban
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -8,7 +8,7 @@ const path = require('path');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vega-waengine-'));
 process.env.VEGA_BASE_DIR = dir;
 const wa = require('../whatsapp');
-test.after(() => { wa.setEngine('v6'); fs.rmSync(dir, { recursive: true, force: true }); });
+test.after(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
 const eslesmisOturum = (ad) => {
     const authDir = path.join(dir, ad);
@@ -18,11 +18,34 @@ const eslesmisOturum = (ad) => {
     return authDir;
 };
 
-test('bilinmeyen motor adı varsayılana (v6) düşer', () => {
-    assert.equal(wa.setEngine('v9'), 'v6');
-    assert.equal(wa.setEngine('v7'), 'v7');
+test('motor her zaman v7 (eski config v6 dese de)', () => {
+    assert.equal(wa.setEngine('v6'), 'v7');
+    assert.equal(wa.setEngine('v9'), 'v7');
     assert.equal(wa.getEngine(), 'v7');
-    wa.setEngine('v6');
+    assert.deepEqual(Object.keys(wa.ENGINES), ['v7']);
+});
+
+test('WA sürümü: canlı kaynakların en yenisi seçilir', async () => {
+    const v = await wa.resolveWaVersion([
+        async () => ({ version: [2, 3000, 1057894411], isLatest: true }),
+        async () => ({ version: [2, 3000, 1057620564], isLatest: true }),
+    ]);
+    assert.deepEqual(v, [2, 3000, 1057894411]);
+});
+
+test('WA sürümü: kaynaklar düşerse gömülü eski sürüme inilmez (405)', async () => {
+    fs.writeFileSync(path.join(wa.DATA_DIR, 'wa-version.json'), JSON.stringify({ version: [2, 3000, 1043857760] }));
+    const v = await wa.resolveWaVersion([
+        async () => ({ version: [2, 3000, 1023223821], isLatest: false, error: new Error('ağ') }),
+        async () => { throw new Error('ENOTFOUND'); },
+    ]);
+    assert.deepEqual(v, wa.VERSION_FLOOR);
+});
+
+test('WA sürümü: önbellek tabandan yeniyse önbellek kullanılır', async () => {
+    fs.writeFileSync(path.join(wa.DATA_DIR, 'wa-version.json'), JSON.stringify({ version: [2, 3000, 1099999999] }));
+    const v = await wa.resolveWaVersion([async () => ({ isLatest: false })]);
+    assert.deepEqual(v, [2, 3000, 1099999999]);
 });
 
 test('v6 oturumu v7 ile ilk açılışta yedeklenir, sonraki açılışlarda yedek ezilmez', () => {
@@ -48,11 +71,10 @@ test('eşlenmemiş klasörde yedek alınmaz', () => {
     assert.equal(fs.readFileSync(path.join(authDir, '.engine'), 'utf8'), 'v7');
 });
 
-test('motor değişimi (restart) 403 beklemesini aşmaz', async () => {
+test('yeniden başlatma (restart) 403 beklemesini aşmaz', async () => {
     const authDir = eslesmisOturum('auth-403');
     fs.writeFileSync(path.join(authDir, 'forbidden.json'), JSON.stringify({ at: Date.now() - 60_000 }));
     const s = wa.createSession({ id: 'eng403', authDir });
-    wa.setEngine('v7');
     const st = await s.restart();
     assert.equal(st.initializing, false);
     assert.equal(st.ready, false);
@@ -60,5 +82,4 @@ test('motor değişimi (restart) 403 beklemesini aşmaz', async () => {
     assert.ok(st.forbidden);
     // Bağlanma denenmediyse v7 klasöre hiç dokunmadı (yedek/işaret yok).
     assert.ok(!fs.existsSync(`${authDir}-v6-yedek`));
-    wa.setEngine('v6');
 });

@@ -247,10 +247,9 @@ function readStoredConfig() {
 let waCfg = (loadConfigFile() || {}).wa || { mode: 'local' };
 const isRelay = () => !!waCfg && waCfg.mode === 'relay' && !!waCfg.relayTarget;
 const isCloud = () => !!waCfg && waCfg.mode === 'cloud';
-// WhatsApp motoru (Baileys sürümü): 'v6' varsayılan, 'v7' gizli numara (LID) sorunu
-// olan hesaplar için Ayarlar'dan açılır. Oturumlar kurulmadan ÖNCE uygulanmalı.
-const waEngine = () => (waCfg && waCfg.engine === 'v7' ? 'v7' : 'v6');
-require('./whatsapp').setEngine(waEngine());
+// WhatsApp motoru: 2026-12-08'den beri tek motor Baileys 7 (seçim kalktı). Config'te
+// eski 'v6' kaydı kalmış olabilir; yok sayılır.
+const waEngine = () => 'v7';
 
 // Cloud modda Baileys'e özgü ban korumalarını (ısınma rampı, saatlik tavan, 403
 // soğuması) kapat. watcher/hatırlatma/sipariş antiban.gate'i DOĞRUDAN çağırıyor;
@@ -770,9 +769,7 @@ app.post('/api/settings/wa', async (req, res) => {
         if (!cloud.phoneNumberId) return res.status(400).json({ success: false, message: 'Telefon Numarası Kimliği (Phone Number ID) gerekli — Meta panelinde WhatsApp > API Kurulumu altında.' });
         if (!cloud.token) return res.status(400).json({ success: false, message: 'Erişim anahtarı (Access Token) gerekli.' });
     }
-    // Motor alanı gönderilmediyse mevcut korunur (eski arayüz kaydı v7'yi sıfırlamasın).
-    const engine = ['v6', 'v7'].includes(b.engine) ? b.engine : waEngine();
-    const engineChanged = engine !== waEngine();
+    const engine = waEngine();
     const next = { mode, relayTarget: relayTarget || '', relayToken, cloud, engine };
     try {
         const existing = loadConfigFile() || {};
@@ -783,12 +780,6 @@ app.post('/api/settings/wa', async (req, res) => {
         syncCloudInbox();
     } catch (e) {
         return res.status(500).json({ success: false, message: 'Ayar kaydedilemedi: ' + e.message });
-    }
-    // Motor değişti: oturumlar SİLİNMEDEN yeni motorla yeniden bağlanır (QR istemez).
-    if (engineChanged) {
-        require('./whatsapp').setEngine(engine);
-        console.log(`[WhatsApp] Motor değişti → ${engine}; oturumlar yeniden bağlanıyor.`);
-        if (!isRelay() && !isCloud()) accounts.restartAll().catch(() => { });
     }
     // Relay'e geçildiyse hemen durum çek + otomasyon zaten relay guard'ıyla susar.
     if (isRelay()) { try { await pollRelayStatus(); } catch { /* yok say */ } }

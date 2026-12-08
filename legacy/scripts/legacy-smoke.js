@@ -13,7 +13,7 @@ const { app, BrowserWindow } = require('electron');
 app.on('window-all-closed', () => { /* çıkma */ });
 
 const results = [];
-// SMOKE_ONLY="v6,pdfkit" → yalnız adında bu parçalardan biri geçen kontroller
+// SMOKE_ONLY="v7,pdfkit" → yalnız adında bu parçalardan biri geçen kontroller
 const ONLY = (process.env.SMOKE_ONLY || '').split(',').map((s) => s.trim()).filter(Boolean);
 const check = async (name, fn) => {
     if (ONLY.length && !ONLY.some((o) => name.includes(o))) return;
@@ -63,7 +63,6 @@ app.whenReady().then(async () => {
         if (hex !== 'eb70f01dede9afafa449eee1b1286504e1f62388b3f7dd4f956697b0e828fe18') throw new Error(`beklenmeyen çıktı ${hex}`);
         return 'RFC 5869 ile aynı';
     });
-    await check('Baileys v6 → QR', () => qrFor('baileys-v6.cjs'));
     await check('Baileys v7 → QR', () => qrFor('baileys-v7.cjs'));
     await check('express + qrcode + multer + cors', async () => {
         for (const m of ['express', 'qrcode', 'multer', 'cors', 'electron-updater']) require(m);
