@@ -10,7 +10,7 @@
     "build": "node build.js"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.18",
+    "@whiskeysockets/baileys": "^7.1.1",
     "cors": "^2.8.5",
     "express": "^4.21.0",
     "mssql": "^11.0.1",
